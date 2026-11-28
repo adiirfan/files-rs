@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Local storage (Android 11+ All Files Access + legacy fallback) -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <!-- LAN shares (SMB/SFTP/WebDAV/FTP), Cloud Drives, and update checks -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <application
+        android:label="Files"
+        android:allowBackup="false"
+        android:hasCode="true"
+        android:requestLegacyExternalStorage="true"
+        android:theme="@style/HoloFilesTheme">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboardHidden|keyboard|navigation|uiMode|fontScale|fontWeightAdjustment|locale|layoutDirection|colorMode|touchscreen|mcc|mnc"
+            android:windowSoftInputMode="adjustNothing|stateAlwaysHidden">
+            <meta-data android:name="android.app.lib_name" android:value="files" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- OAuth2 redirect callback for Cloud Drives -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="filesrs" android:host="oauth" />
+            </intent-filter>
+        </activity>
+
+        <provider
+            android:name=".LocalFileProvider"
+            android:authorities="dev.filesrs.app.provider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>

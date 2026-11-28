@@ -1,0 +1,25 @@
+[package]
+name = "files-vfs"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+files-core = { path = "../core" }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+hmac = "0.12"
+log = "0.4"
+md-5 = "0.10"
+md4 = "0.10"
+percent-encoding = "2"
+quick-xml = "0.37"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+webpki-roots = "0.26"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+russh = { version = "0.52", default-features = false }
+russh-sftp = "2.1"
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "sync", "time"] }

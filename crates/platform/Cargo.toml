@@ -1,0 +1,21 @@
+[package]
+name = "holo-platform"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+files-core = { path = "../core" }
+files-draw = { path = "../draw" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+ndk = "0.9"
+khronos-egl = { version = "6", features = ["static", "no-pkg-config"] }
+glow = "0.18"
+jni = "0.22"
+libc = "0.2"
+log = "0.4"
+android_logger = "0.15"
+memmap2 = "0.9"
+ab_glyph = "0.2.32"
+bytemuck = "1"

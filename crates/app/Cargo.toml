@@ -1,0 +1,27 @@
+[package]
+name = "files-app"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+name = "files"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+files-core = { path = "../core" }
+files-draw = { path = "../draw" }
+files-vfs = { path = "../vfs" }
+holo-platform = { path = "../platform" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+ndk = "0.9"
+khronos-egl = { version = "6", features = ["static", "no-pkg-config"] }
+glow = "0.18"
+jni = "0.22"
+libc = "0.2"
+log = "0.4"
+android_logger = "0.15"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+bytemuck = "1"

@@ -1,0 +1,302 @@
+package dev.filesrs.app;
+
+import android.Manifest;
+import android.app.NativeActivity;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.StatFs;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
+import android.provider.Settings;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.Selection;
+import android.view.HapticFeedbackConstants;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
+import android.view.inputmethod.TextAttribute;
+import android.webkit.MimeTypeMap;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
+
+/** Thin Android NativeActivity bridge; all UI rendering and file/network/cloud logic lives in Rust (libfiles). */
+public class MainActivity extends NativeActivity {
+    static { System.loadLibrary("files"); }
+
+    private View input;
+    private final Editable text = Editable.Factory.getInstance().newEditable("");
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        Updater.onUpdate(Updater.IDLE, Updater.myVersion(this), 0);
+        getWindow().getDecorView().setOnApplyWindowInsetsListener((v, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets i = insets.getInsets(
+                        android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+                onInsets(i.top, i.bottom, i.left, i.right);
+            } else {
+                onInsets(insets.getStableInsetTop(), insets.getStableInsetBottom(),
+                        insets.getStableInsetLeft(), insets.getStableInsetRight());
+            }
+            return v.onApplyWindowInsets(insets);
+        });
+        input = new View(this) {
+            @Override public boolean onCheckIsTextEditor() { return true; }
+            @Override public InputConnection onCreateInputConnection(EditorInfo info) {
+                info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+                info.imeOptions = EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+                return new Bridge(this, text);
+            }
+        };
+        input.setFocusableInTouchMode(true);
+        addContentView(input, new ViewGroup.LayoutParams(1, 1));
+        handleOAuthIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        handleOAuthIntent(intent);
+    }
+
+    private void handleOAuthIntent(Intent intent) {
+        if (intent == null) return;
+        Uri data = intent.getData();
+        if (data != null && "filesrs".equals(data.getScheme())) {
+            onOAuthCallback(data.toString());
+        }
+    }
+
+    public boolean hasStoragePermission() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            return Environment.isExternalStorageManager();
+        }
+        return checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    public void requestStoragePermission() {
+        runOnUiThread(() -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:" + getPackageName()));
+                    startActivity(i);
+                } catch (RuntimeException e) {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                    } catch (RuntimeException ignored) {}
+                }
+            } else {
+                requestPermissions(new String[] {
+                        Manifest.permission.READ_EXTERNAL_STORAGE,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                }, 101);
+            }
+        });
+    }
+
+    /** Returns mounted local storage volumes as "id\tname\tpath\tused\ttotal\tremovable\n". */
+    public String storageVolumes() {
+        StringBuilder out = new StringBuilder();
+        try {
+            StorageManager sm = (StorageManager) getSystemService(STORAGE_SERVICE);
+            List<StorageVolume> vols = sm.getStorageVolumes();
+            int idx = 0;
+            for (StorageVolume v : vols) {
+                File dir = Build.VERSION.SDK_INT >= 30 ? v.getDirectory() : null;
+                if (dir == null && v.isPrimary()) dir = Environment.getExternalStorageDirectory();
+                if (dir == null || !dir.exists()) continue;
+                String name = v.isPrimary() ? "Internal Storage" : v.getDescription(this);
+                if (name == null || name.isEmpty()) name = v.isRemovable() ? "External Storage" : "Internal Storage";
+                long total = 0, used = 0;
+                try {
+                    StatFs sf = new StatFs(dir.getAbsolutePath());
+                    total = sf.getTotalBytes();
+                    used = total - sf.getAvailableBytes();
+                } catch (RuntimeException ignored) {}
+                String id = v.isPrimary() ? "internal" : "vol" + idx;
+                out.append(id).append('\t')
+                   .append(name.replace('\t', ' ').replace('\n', ' ')).append('\t')
+                   .append(dir.getAbsolutePath()).append('\t')
+                   .append(used).append('\t')
+                   .append(total).append('\t')
+                   .append(v.isRemovable() ? '1' : '0').append('\n');
+                idx++;
+            }
+        } catch (RuntimeException ignored) {}
+        if (out.length() == 0) {
+            File ext = Environment.getExternalStorageDirectory();
+            long total = 0, used = 0;
+            try {
+                StatFs sf = new StatFs(ext.getAbsolutePath());
+                total = sf.getTotalBytes();
+                used = total - sf.getAvailableBytes();
+            } catch (RuntimeException ignored) {}
+            out.append("internal\tInternal Storage\t").append(ext.getAbsolutePath())
+               .append('\t').append(used).append('\t').append(total).append("\t0\n");
+        }
+        return out.toString();
+    }
+
+    public boolean openFile(String path) {
+        try {
+            File f = new File(path);
+            if (!f.exists()) return false;
+            Uri uri = LocalFileProvider.uriForFile(f);
+            String mime = mimeFor(path);
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, mime);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            runOnUiThread(() -> {
+                try { startActivity(Intent.createChooser(i, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+                catch (RuntimeException ignored) {}
+            });
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    public boolean shareFiles(String newlinePaths) {
+        try {
+            ArrayList<Uri> uris = new ArrayList<>();
+            String firstMime = "*/*";
+            for (String p : newlinePaths.split("\n")) {
+                if (p.isEmpty()) continue;
+                File f = new File(p);
+                if (f.isFile()) {
+                    if (uris.isEmpty()) firstMime = mimeFor(p);
+                    uris.add(LocalFileProvider.uriForFile(f));
+                }
+            }
+            if (uris.isEmpty()) return false;
+            Intent i = new Intent(uris.size() == 1 ? Intent.ACTION_SEND : Intent.ACTION_SEND_MULTIPLE);
+            i.setType(uris.size() == 1 ? firstMime : "*/*");
+            if (uris.size() == 1) i.putExtra(Intent.EXTRA_STREAM, uris.get(0));
+            else i.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            runOnUiThread(() -> {
+                try { startActivity(Intent.createChooser(i, "Share").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+                catch (RuntimeException ignored) {}
+            });
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    public void openUrl(String url) {
+        runOnUiThread(() -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (RuntimeException ignored) {}
+        });
+    }
+
+    private static String mimeFor(String path) {
+        int dot = path.lastIndexOf('.');
+        if (dot >= 0 && dot + 1 < path.length()) {
+            String ext = path.substring(dot + 1).toLowerCase();
+            if ("apk".equals(ext)) return "application/vnd.android.package-archive";
+            String m = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (m != null) return m;
+        }
+        return "*/*";
+    }
+
+    public void showKeyboard(boolean show) {
+        runOnUiThread(() -> {
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (show) { input.requestFocus(); imm.showSoftInput(input, 0); }
+            else {
+                imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
+                input.clearFocus();
+            }
+        });
+    }
+
+    public void setText(String initial) {
+        runOnUiThread(() -> {
+            BaseInputConnection.removeComposingSpans(text);
+            text.replace(0, text.length(), initial == null ? "" : initial);
+            Selection.setSelection(text, text.length());
+            ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).restartInput(input);
+            onText(text.toString(), text.length(), text.length(), -1, -1);
+        });
+    }
+
+    public void clearText() { setText(""); }
+
+    public void buzz() {
+        runOnUiThread(() -> getWindow().getDecorView().performHapticFeedback(HapticFeedbackConstants.LONG_PRESS));
+    }
+
+    public void checkForUpdate() { runOnUiThread(() -> Updater.check(this)); }
+    public void installUpdate() { runOnUiThread(() -> Updater.install(this)); }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        onTrim(level);
+        if (level >= TRIM_MEMORY_BACKGROUND) System.gc();
+    }
+
+    private static native void onText(String text, int selStart, int selEnd, int compStart, int compEnd);
+    private static native void onAction();
+    private static native void onTrim(int level);
+    private static native void onInsets(int top, int bottom, int left, int right);
+    private static native void onOAuthCallback(String uri);
+
+    private static final class Bridge extends BaseInputConnection {
+        private final Editable text;
+        Bridge(View v, Editable text) { super(v, true); this.text = text; }
+        @Override public Editable getEditable() { return text; }
+        private boolean push(boolean r) {
+            Editable e = getEditable();
+            onText(e.toString(), Selection.getSelectionStart(e), Selection.getSelectionEnd(e),
+                    getComposingSpanStart(e), getComposingSpanEnd(e));
+            return r;
+        }
+        @Override public boolean commitText(CharSequence t, int p) { return push(super.commitText(t, p)); }
+        @Override public boolean setComposingText(CharSequence t, int p) { return push(super.setComposingText(t, p)); }
+        @Override public boolean finishComposingText() { return push(super.finishComposingText()); }
+        @Override public boolean deleteSurroundingText(int b, int a) { return push(super.deleteSurroundingText(b, a)); }
+        @Override public boolean setSelection(int s, int e) { return push(super.setSelection(s, e)); }
+        @Override public boolean setComposingRegion(int s, int e) { return push(super.setComposingRegion(s, e)); }
+        @Override public boolean deleteSurroundingTextInCodePoints(int b, int a) {
+            return push(super.deleteSurroundingTextInCodePoints(b, a));
+        }
+        @Override public boolean replaceText(int start, int end, CharSequence t, int p, TextAttribute attr) {
+            return push(super.replaceText(start, end, t, p, attr));
+        }
+        @Override public boolean endBatchEdit() { boolean more = super.endBatchEdit(); push(true); return more; }
+        @Override public boolean performEditorAction(int action) { onAction(); return true; }
+        @Override public boolean sendKeyEvent(KeyEvent k) {
+            if (k.getAction() != KeyEvent.ACTION_DOWN) return true;
+            Editable e = getEditable();
+            int s = Selection.getSelectionStart(e), end = Selection.getSelectionEnd(e);
+            switch (k.getKeyCode()) {
+                case KeyEvent.KEYCODE_DEL:
+                    if (s != end) { e.delete(Math.min(s, end), Math.max(s, end)); return push(true); }
+                    return push(super.deleteSurroundingTextInCodePoints(1, 0));
+                case KeyEvent.KEYCODE_ENTER: onAction(); return true;
+                default:
+                    int u = k.getUnicodeChar();
+                    return u == 0 || commitText(new String(Character.toChars(u)), 1);
+            }
+        }
+    }
+}
