@@ -110,6 +110,11 @@ impl BrowserState {
                 SortBy::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
                 SortBy::Date => b.modified.cmp(&a.modified).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
                 SortBy::Size => b.size.cmp(&a.size).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+                SortBy::Type => {
+                    let ext_a = a.name.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
+                    let ext_b = b.name.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
+                    ext_a.cmp(&ext_b).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                }
             };
             if desc { ord.reverse() } else { ord }
         });

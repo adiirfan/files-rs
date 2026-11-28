@@ -140,6 +140,7 @@ impl Settings {
             SortBy::Name => "name",
             SortBy::Date => "date",
             SortBy::Size => "size",
+            SortBy::Type => "type",
         };
         format!(
             "set accent {}\nset show_hidden {}\nset thumbnails {}\nset glow {}\nset animations {}\nset view {}\nset sort {}\nset sort_desc {}\n",
@@ -182,6 +183,7 @@ impl Settings {
                     "name" => out.sort = SortBy::Name,
                     "date" => out.sort = SortBy::Date,
                     "size" => out.sort = SortBy::Size,
+                    "type" => out.sort = SortBy::Type,
                     _ => {}
                 },
                 "sort_desc" => out.sort_desc = parse_on_off(v).unwrap_or(out.sort_desc),

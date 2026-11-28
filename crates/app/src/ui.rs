@@ -16,7 +16,7 @@ use files_core::geometry::{Insets, LayoutMetrics, R4, inside};
 use files_core::longpress::{LONG_PRESS, LongPress};
 use files_core::model::{
     BackendId, Category, CategoryStats, ClipMode, ConnectionConfig, Entry, EntryKind, NavTarget,
-    Protocol, ViewMode, format_bytes, format_date,
+    Protocol, SortBy, ViewMode, format_bytes, format_date,
 };
 use files_core::scroll::{ListGesture, Scroller};
 use files_core::settings::Settings;
@@ -68,6 +68,7 @@ struct Slide {
 #[derive(Clone, Debug)]
 enum Dialog {
     NewMenu,
+    SortMenu,
     ItemMenu(Entry),
     TextInput {
         title: String,
@@ -1094,10 +1095,7 @@ impl FilesUi {
                 self.content_scroller.reset();
             }
             Hit::BottomSort => {
-                self.settings.sort = self.settings.sort.next();
-                self.save_settings();
-                self.browser.rebuild_visible(self.settings.show_hidden, self.settings.sort, self.settings.sort_desc);
-                self.toast(format!("Sorted by {}", self.settings.sort.label()));
+                self.dialog = Some(Dialog::SortMenu);
             }
             Hit::PermBanner => bridge::request_storage_permission(app),
             Hit::HomeStorageCard => {
@@ -1209,6 +1207,7 @@ impl FilesUi {
         let w = (320.0 * d).min(m.screen_w - 32.0 * d);
         let h = match &self.dialog {
             Some(Dialog::NewMenu) => 3.0 * 52.0 * d + 2.0 * d,
+            Some(Dialog::SortMenu) => 50.0 * d + (SortBy::ALL.len() as f32 + 1.0) * 48.0 * d + 2.0 * d,
             Some(Dialog::ItemMenu(e)) => {
                 let rows = if self.browser.current == NavTarget::Trash { 3 } else if e.name.to_ascii_lowercase().ends_with(".zip") { 7 } else { 6 };
                 56.0 * d + rows as f32 * 48.0 * d + 2.0 * d
@@ -1246,6 +1245,32 @@ impl FilesUi {
                     }
                     1 => self.open_add_connection(app, false, Protocol::Smb),
                     _ => self.open_add_connection(app, true, Protocol::GoogleDrive),
+                }
+            }
+            Dialog::SortMenu => {
+                let ry = y - (r.1 + 50.0 * d);
+                if ry < 0.0 {
+                    return;
+                }
+                let row = (ry / (48.0 * d)).floor() as usize;
+                if row < SortBy::ALL.len() {
+                    let chosen = SortBy::ALL[row];
+                    if self.settings.sort == chosen {
+                        self.settings.sort_desc = !self.settings.sort_desc;
+                    } else {
+                        self.settings.sort = chosen;
+                        self.settings.sort_desc = false;
+                    }
+                    self.save_settings();
+                    self.browser.rebuild_visible(self.settings.show_hidden, self.settings.sort, self.settings.sort_desc);
+                    self.content_scroller.reset();
+                    self.dialog = None;
+                    self.toast(format!("Sorted by {} ({})", self.settings.sort.label(), self.settings.sort.order_label(self.settings.sort_desc)));
+                } else if row == SortBy::ALL.len() {
+                    self.settings.sort_desc = !self.settings.sort_desc;
+                    self.save_settings();
+                    self.browser.rebuild_visible(self.settings.show_hidden, self.settings.sort, self.settings.sort_desc);
+                    self.content_scroller.reset();
                 }
             }
             Dialog::ItemMenu(entry) => {
@@ -1978,6 +2003,30 @@ impl FilesUi {
                     }
                     r.text_spaced(gl, batch, lbl, dr.0 + 16.0 * d, ry + 31.0 * d, 13.0 * d, 0.5 * d, dr.2 - 32.0 * d, white, Weight::Medium);
                 }
+            }
+            Dialog::SortMenu => {
+                r.text_spaced(gl, batch, "SORT BY", dr.0 + 16.0 * d, dr.1 + 31.0 * d, 13.0 * d, 0.6 * d, dr.2 - 32.0 * d, accent, Weight::Bold);
+                batch.rect(Rect::new(dr.0 + 1.0 * d, dr.1 + 48.0 * d, dr.2 - 2.0 * d, 2.0 * d), accent, 0.0);
+                for (i, &opt) in SortBy::ALL.iter().enumerate() {
+                    let ry = dr.1 + 50.0 * d + i as f32 * 48.0 * d;
+                    let active = self.settings.sort == opt;
+                    if active {
+                        batch.rect(Rect::new(dr.0 + 1.0 * d, ry, dr.2 - 2.0 * d, 47.0 * d), accent.with_alpha(0.14), 0.0);
+                        batch.rect(Rect::new(dr.0 + 1.0 * d, ry, 3.0 * d, 47.0 * d), accent, 0.0);
+                    }
+                    r.text(gl, batch, opt.label(), dr.0 + 16.0 * d, ry + 29.0 * d, 15.0 * d, dr.2 - 110.0 * d, if active { white } else { Rgba::hex(0xCCCCCC) }, if active { Weight::Medium } else { Weight::Light });
+                    if active {
+                        let tag = opt.order_label(self.settings.sort_desc);
+                        let tw = r.measure(tag, 12.5 * d, 90.0 * d, Weight::Medium);
+                        r.text(gl, batch, tag, dr.0 + dr.2 - tw - 16.0 * d, ry + 29.0 * d, 12.5 * d, 90.0 * d, accent, Weight::Medium);
+                    }
+                    batch.rect(Rect::new(dr.0 + 1.0 * d, ry + 47.0 * d, dr.2 - 2.0 * d, 1.0 * d), Rgba::hex(POPUP_LINE), 0.0);
+                }
+                let oy = dr.1 + 50.0 * d + SortBy::ALL.len() as f32 * 48.0 * d;
+                r.text(gl, batch, "Order", dr.0 + 16.0 * d, oy + 29.0 * d, 14.5 * d, dr.2 - 140.0 * d, quiet, Weight::Regular);
+                let order_txt = format!("{}  \u{21C5}", self.settings.sort.order_label(self.settings.sort_desc));
+                let ow = r.measure(&order_txt, 13.0 * d, 120.0 * d, Weight::Medium);
+                r.text(gl, batch, &order_txt, dr.0 + dr.2 - ow - 16.0 * d, oy + 29.0 * d, 13.0 * d, 120.0 * d, accent, Weight::Medium);
             }
             Dialog::ItemMenu(entry) => {
                 r.text(gl, batch, &entry.name, dr.0 + 16.0 * d, dr.1 + 26.0 * d, 14.5 * d, dr.2 - 32.0 * d, white, Weight::Medium);

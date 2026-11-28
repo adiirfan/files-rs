@@ -272,22 +272,38 @@ pub enum SortBy {
     Name,
     Date,
     Size,
+    Type,
 }
 
 impl SortBy {
+    pub const ALL: [SortBy; 4] = [SortBy::Name, SortBy::Date, SortBy::Size, SortBy::Type];
+
     pub fn next(self) -> SortBy {
         match self {
             SortBy::Name => SortBy::Date,
             SortBy::Date => SortBy::Size,
-            SortBy::Size => SortBy::Name,
+            SortBy::Size => SortBy::Type,
+            SortBy::Type => SortBy::Name,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             SortBy::Name => "Name",
-            SortBy::Date => "Date",
+            SortBy::Date => "Date modified",
             SortBy::Size => "Size",
+            SortBy::Type => "Type",
+        }
+    }
+
+    pub fn order_label(self, reversed: bool) -> &'static str {
+        match (self, reversed) {
+            (SortBy::Name | SortBy::Type, false) => "A–Z",
+            (SortBy::Name | SortBy::Type, true) => "Z–A",
+            (SortBy::Date, false) => "Newest",
+            (SortBy::Date, true) => "Oldest",
+            (SortBy::Size, false) => "Largest",
+            (SortBy::Size, true) => "Smallest",
         }
     }
 }
