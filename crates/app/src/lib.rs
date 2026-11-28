@@ -6,7 +6,7 @@ mod thumbs;
 mod ui;
 mod worker;
 
-pub(crate) use holo_platform::{fonts, gl_surface, holo, refresh, render, update, vsync};
+pub(crate) use holo_platform::{gl_surface, refresh, render, update, vsync};
 
 holo_platform::updater_jni!(Java_dev_filesrs_app_Updater_onUpdate, crate::bridge::wake);
 

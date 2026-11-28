@@ -16,7 +16,7 @@ use files_core::geometry::{Insets, LayoutMetrics, R4, inside};
 use files_core::longpress::{LONG_PRESS, LongPress};
 use files_core::model::{
     BackendId, Category, CategoryStats, ClipMode, ConnectionConfig, Entry, EntryKind, NavTarget,
-    Protocol, SortBy, ViewMode, format_bytes, format_date,
+    Protocol, ViewMode, format_bytes, format_date,
 };
 use files_core::scroll::{ListGesture, Scroller};
 use files_core::settings::Settings;
@@ -80,6 +80,7 @@ enum Dialog {
         active_field: usize,
         fields: [String; 6], // [name, host, port, share/bucket, user, secret/token]
     },
+    #[allow(dead_code)]
     ConfirmDeleteConn(String),
 }
 
@@ -160,6 +161,9 @@ pub struct FilesUi {
     press: LongPress,
     press_entry: Option<usize>,
     in_sidebar_touch: bool,
+    in_content_touch: bool,
+    touch_down_pos: Option<(f32, f32)>,
+    edge_open_armed: bool,
 }
 
 impl FilesUi {
@@ -205,6 +209,9 @@ impl FilesUi {
             press: LongPress::new(LONG_PRESS, 12.0 * density),
             press_entry: None,
             in_sidebar_touch: false,
+            in_content_touch: false,
+            touch_down_pos: None,
+            edge_open_armed: false,
         };
         ui.refresh_home();
         ui
@@ -612,10 +619,13 @@ impl FilesUi {
 
         match t.kind {
             TouchKind::Down => {
+                self.touch_down_pos = Some((t.x, t.y));
                 self.in_sidebar_touch = sb_vis && inside(sb_rect, t.x, t.y);
+                self.in_content_touch = !self.in_sidebar_touch && !self.sidebar_open() && inside(m.content, t.x, t.y);
+                self.edge_open_armed = !m.pinned_sidebar && !self.sidebar_open() && t.x <= m.insets.left + 32.0 * m.d;
                 if self.in_sidebar_touch {
                     self.sidebar_scroller.touch_down(t.x, t.y, t.t);
-                } else if !self.sidebar_open() && inside(m.content, t.x, t.y) {
+                } else if self.in_content_touch {
                     self.content_scroller.touch_down(t.x, t.y, t.t);
                 }
                 self.pressed = self.hit_test(m, t.x, t.y, t.t);
@@ -629,17 +639,46 @@ impl FilesUi {
             }
             TouchKind::Move => {
                 self.press.moved(t.x, t.y);
+                if !m.pinned_sidebar
+                    && let Some((sx, sy)) = self.touch_down_pos
+                {
+                    let dx = t.x - sx;
+                    let dy = t.y - sy;
+                    if self.edge_open_armed && dx > 28.0 * m.d && dx > dy.abs() * 1.3 {
+                        self.edge_open_armed = false;
+                        if self.in_content_touch {
+                            self.content_scroller.touch_cancel(t.t);
+                            self.in_content_touch = false;
+                        }
+                        self.pressed = None;
+                        self.press.cancel();
+                        self.press_entry = None;
+                        self.open_sidebar(t.t);
+                        return true;
+                    }
+                    if self.in_sidebar_touch && dx < -36.0 * m.d && dx.abs() > dy.abs() * 1.3 {
+                        self.sidebar_scroller.touch_cancel(t.t);
+                        self.in_sidebar_touch = false;
+                        self.pressed = None;
+                        self.close_sidebar(t.t);
+                        return true;
+                    }
+                }
                 if self.in_sidebar_touch {
                     self.sidebar_scroller.touch_move(t.x, t.y, t.t);
                     if self.sidebar_scroller.moved() {
                         self.pressed = None;
                     }
-                } else if !self.sidebar_open() {
+                } else if self.in_content_touch {
                     self.content_scroller.touch_move(t.x, t.y, t.t);
                     if self.content_scroller.moved() {
                         self.pressed = None;
                         self.press.cancel();
                     }
+                } else if let Some((sx, sy)) = self.touch_down_pos
+                    && (t.x - sx).hypot(t.y - sy) > 20.0 * m.d
+                {
+                    self.pressed = None;
                 }
             }
             TouchKind::Cancel => {
@@ -649,19 +688,26 @@ impl FilesUi {
                 self.content_scroller.touch_cancel(t.t);
                 self.pressed = None;
                 self.in_sidebar_touch = false;
+                self.in_content_touch = false;
+                self.touch_down_pos = None;
+                self.edge_open_armed = false;
             }
             TouchKind::Up => {
                 self.press.up();
                 self.press_entry = None;
                 let was_sb = self.in_sidebar_touch;
+                let was_content = self.in_content_touch;
                 self.in_sidebar_touch = false;
+                self.in_content_touch = false;
+                let down_pos = self.touch_down_pos.take();
+                self.edge_open_armed = false;
                 let pressed = self.pressed.take();
                 let is_tap = if was_sb {
                     matches!(self.sidebar_scroller.touch_up(t.x, t.y, t.t), ListGesture::Tap { .. })
-                } else if !self.sidebar_open() {
+                } else if was_content {
                     matches!(self.content_scroller.touch_up(t.x, t.y, t.t), ListGesture::Tap { .. })
                 } else {
-                    true
+                    down_pos.is_none_or(|(sx, sy)| (t.x - sx).hypot(t.y - sy) <= 24.0 * m.d)
                 };
                 if is_tap {
                     let now_hit = self.hit_test(m, t.x, t.y, t.t);
@@ -714,7 +760,7 @@ impl FilesUi {
                 }
                 return None;
             }
-            if x < m.header.0 + 60.0 * d {
+            if x < m.header.0 + 68.0 * d {
                 return Some(Hit::HeaderLeft);
             }
             if x >= m.header.0 + m.header.2 - 92.0 * d {

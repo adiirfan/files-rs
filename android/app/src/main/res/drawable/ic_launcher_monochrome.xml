@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 13+ themed monochrome folder icon. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
+        android:pathData="M32,35h16l4,5h24a2,2 0 0 1 2,2v31a2,2 0 0 1 -2,2h-44a2,2 0 0 1 -2,-2v-36a2,2 0 0 1 2,-2z M33,44v2.5h42v-2.5z M36,54v3h22v-3z" />
+</vector>

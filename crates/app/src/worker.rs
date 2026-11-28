@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use files_core::model::{BackendId, Category, CategoryStats, ConnectionConfig, Entry, NavTarget, TransferProgress};
+use files_core::model::{BackendId, CategoryStats, ConnectionConfig, Entry, NavTarget, TransferProgress};
 use files_vfs::{local, open_backend, transfer_items};
 
 use crate::bridge;

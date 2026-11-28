@@ -140,6 +140,7 @@ pub fn share_files(app: &AndroidApp, paths: &[String]) -> bool {
     .unwrap_or(false)
 }
 
+#[allow(dead_code)]
 pub fn open_url(app: &AndroidApp, url: &str) {
     let _ = with_activity(app, |env, act| {
         let s = env.new_string(url)?;
