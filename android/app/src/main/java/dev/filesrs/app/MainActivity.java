@@ -2,8 +2,10 @@ package dev.filesrs.app;
 
 import android.Manifest;
 import android.app.NativeActivity;
+import android.content.ContentUris;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -11,6 +13,7 @@ import android.os.Environment;
 import android.os.StatFs;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
@@ -157,12 +160,33 @@ public class MainActivity extends NativeActivity {
         return out.toString();
     }
 
+    private Uri mediaStoreUri(File file, String mime) {
+        if (mime == null) return null;
+        Uri collection = null;
+        if (mime.startsWith("image/")) collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+        else if (mime.startsWith("video/")) collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
+        else if (mime.startsWith("audio/")) collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+        if (collection == null) return null;
+        try (Cursor c = getContentResolver().query(
+                collection,
+                new String[] { MediaStore.MediaColumns._ID },
+                MediaStore.MediaColumns.DATA + "=?",
+                new String[] { file.getAbsolutePath() },
+                null)) {
+            if (c != null && c.moveToFirst()) {
+                return ContentUris.withAppendedId(collection, c.getLong(0));
+            }
+        } catch (RuntimeException ignored) {}
+        return null;
+    }
+
     public boolean openFile(String path) {
         try {
             File f = new File(path);
             if (!f.exists()) return false;
-            Uri uri = LocalFileProvider.uriForFile(f);
             String mime = mimeFor(path);
+            Uri uri = mediaStoreUri(f, mime);
+            if (uri == null) uri = LocalFileProvider.uriForFile(f);
             Intent i = new Intent(Intent.ACTION_VIEW);
             i.setDataAndType(uri, mime);
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
