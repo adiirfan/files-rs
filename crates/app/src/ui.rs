@@ -1217,7 +1217,13 @@ impl FilesUi {
             Some(Dialog::ConfirmDeleteConn(_)) => 140.0 * d,
             None => 0.0,
         };
-        ((m.screen_w - w) / 2.0, ((m.screen_h - h) / 2.0).max(m.insets.top + 12.0 * d), w, h)
+        let top_anchored = matches!(self.dialog, Some(Dialog::AddConnection { .. } | Dialog::TextInput { .. }));
+        let y = if top_anchored {
+            m.insets.top + 12.0 * d
+        } else {
+            ((m.screen_h - h) / 2.0).max(m.insets.top + 12.0 * d)
+        };
+        ((m.screen_w - w) / 2.0, y, w, h)
     }
 
     fn tap_dialog(&mut self, app: &AndroidApp, m: LayoutMetrics, x: f32, y: f32) {

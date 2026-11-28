@@ -69,17 +69,22 @@ impl BrowserState {
                 && let Some(parent) = parent_path(path)
             {
                 let next = NavTarget::Directory { backend: backend.clone(), path: parent };
+                if self.history.last() == Some(&next) {
+                    self.history.pop();
+                }
                 self.current = next.clone();
                 self.query.clear();
                 self.error = None;
                 return Some(next);
             }
         }
-        if let Some(prev) = self.history.pop() {
-            self.current = prev.clone();
-            self.query.clear();
-            self.error = None;
-            return Some(prev);
+        while let Some(prev) = self.history.pop() {
+            if prev != self.current {
+                self.current = prev.clone();
+                self.query.clear();
+                self.error = None;
+                return Some(prev);
+            }
         }
         if self.current != NavTarget::BrowseHome {
             self.current = NavTarget::BrowseHome;
