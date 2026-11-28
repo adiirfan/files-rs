@@ -16,6 +16,7 @@
         android:allowBackup="false"
         android:hasCode="true"
         android:requestLegacyExternalStorage="true"
+        android:enableOnBackInvokedCallback="true"
         android:theme="@style/HoloFilesTheme">
         <activity
             android:name=".MainActivity"

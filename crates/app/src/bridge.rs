@@ -16,6 +16,7 @@ static IME_ACTION: Mutex<bool> = Mutex::new(false);
 static TRIM_LEVEL: Mutex<Option<i32>> = Mutex::new(None);
 static INSETS: Mutex<Option<[i32; 4]>> = Mutex::new(None);
 static OAUTH_URI: Mutex<Option<String>> = Mutex::new(None);
+static BACK_PRESSED: Mutex<bool> = Mutex::new(false);
 
 pub fn init(app: &AndroidApp) {
     waker::init(app);
@@ -43,6 +44,10 @@ pub fn bar_insets() -> Option<[i32; 4]> {
 
 pub fn take_oauth_callback() -> Option<String> {
     OAUTH_URI.lock().unwrap().take()
+}
+
+pub fn take_back() -> bool {
+    std::mem::take(&mut *BACK_PRESSED.lock().unwrap())
 }
 
 pub fn show_keyboard(app: &AndroidApp, show: bool) {
@@ -207,5 +212,11 @@ pub extern "system" fn Java_dev_filesrs_app_MainActivity_onOAuthCallback<'l>(
         Ok(())
     });
     outcome.resolve::<jni::errors::LogErrorAndDefault>();
+    wake();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filesrs_app_MainActivity_onBack<'l>(_env: EnvUnowned<'l>, _class: JClass<'l>) {
+    *BACK_PRESSED.lock().unwrap() = true;
     wake();
 }

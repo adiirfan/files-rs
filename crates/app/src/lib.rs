@@ -144,7 +144,7 @@ fn android_main(app: AndroidApp) {
         if ui.tick(&app, now) {
             sched.request_redraw();
         }
-        if input.back {
+        if input.back || bridge::take_back() {
             if ui.back(&app, now) {
                 sched.request_redraw();
             } else {

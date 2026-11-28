@@ -62,6 +62,12 @@ public class MainActivity extends NativeActivity {
         };
         input.setFocusableInTouchMode(true);
         addContentView(input, new ViewGroup.LayoutParams(1, 1));
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    MainActivity::onBack
+            );
+        }
         handleOAuthIntent(getIntent());
     }
 
@@ -259,6 +265,7 @@ public class MainActivity extends NativeActivity {
     private static native void onTrim(int level);
     private static native void onInsets(int top, int bottom, int left, int right);
     private static native void onOAuthCallback(String uri);
+    private static native void onBack();
 
     private static final class Bridge extends BaseInputConnection {
         private final Editable text;

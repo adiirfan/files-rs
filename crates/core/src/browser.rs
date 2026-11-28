@@ -59,9 +59,15 @@ impl BrowserState {
             self.selected.clear();
             return None;
         }
-        // If inside a nested directory, step up to parent directory first.
+        // If inside a nested directory (below its backend root), step up to parent first.
         if let NavTarget::Directory { backend, path } = &self.current {
-            if let Some(parent) = parent_path(path) {
+            let at_root = match backend {
+                BackendId::Local(root) => path.trim_end_matches('/') == root.trim_end_matches('/'),
+                BackendId::Remote(_) => path.trim_matches('/').is_empty(),
+            };
+            if !at_root
+                && let Some(parent) = parent_path(path)
+            {
                 let next = NavTarget::Directory { backend: backend.clone(), path: parent };
                 self.current = next.clone();
                 self.query.clear();
