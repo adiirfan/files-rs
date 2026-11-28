@@ -17,10 +17,12 @@ public final class LocalFileProvider extends ContentProvider {
     public static final String AUTHORITY = "dev.filesrs.app.provider";
 
     public static Uri uriForFile(File file) {
+        String abs = file.getAbsolutePath();
+        while (abs.startsWith("/")) abs = abs.substring(1);
         return new Uri.Builder()
                 .scheme("content")
                 .authority(AUTHORITY)
-                .appendEncodedPath(Uri.encode(file.getAbsolutePath(), "/"))
+                .appendEncodedPath(Uri.encode(abs, "/"))
                 .build();
     }
 
