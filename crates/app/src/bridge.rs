@@ -7,7 +7,7 @@ use files_core::ime::ImeState;
 use files_core::model::VolumeInfo;
 use holo_platform::jni_util::with_activity;
 use holo_platform::waker;
-use jni::objects::{JClass, JString, JValue};
+use jni::objects::{JByteArray, JClass, JString, JValue};
 use jni::sys::jint;
 use jni::{EnvUnowned, jni_sig, jni_str};
 
@@ -152,6 +152,28 @@ pub fn open_url(app: &AndroidApp, url: &str) {
         env.call_method(act, jni_str!("openUrl"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&s)])?;
         Ok(())
     });
+}
+
+pub fn video_thumbnail(app: &AndroidApp, path: &str, size: u32) -> Option<Vec<u8>> {
+    with_activity(app, |env, act| {
+        let s = env.new_string(path)?;
+        let obj = env
+            .call_method(
+                act,
+                jni_str!("videoThumbnail"),
+                jni_sig!("(Ljava/lang/String;I)[B"),
+                &[JValue::Object(&s), JValue::Int(size as i32)],
+            )?
+            .l()?;
+        if obj.is_null() {
+            return Ok(None);
+        }
+        let arr = env.cast_local::<JByteArray>(obj)?;
+        let bytes = env.convert_byte_array(&arr)?;
+        Ok(Some(bytes))
+    })
+    .ok()
+    .flatten()
 }
 
 #[unsafe(no_mangle)]

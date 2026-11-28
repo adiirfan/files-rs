@@ -47,7 +47,7 @@ fn android_main(app: AndroidApp) {
     let mut gfx: Option<GlSurface> = None;
     let mut renderer: Option<Renderer> = None;
     let mut batch = Batch::new();
-    let mut thumbs = ThumbLoader::spawn();
+    let mut thumbs = ThumbLoader::spawn(&app);
     let mut ui = FilesUi::new(&app, data_dir, density);
 
     let mut first_frame = true;

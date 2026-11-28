@@ -6,6 +6,11 @@ import android.content.ContentUris;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.media.ThumbnailUtils;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -15,6 +20,7 @@ import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.util.Size;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.Selection;
@@ -236,6 +242,34 @@ public class MainActivity extends NativeActivity {
                 startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             } catch (RuntimeException ignored) {}
         });
+    }
+
+    /** Decode a square premultiplied RGBA video thumbnail off-thread for Rust's GPU atlas. */
+    public byte[] videoThumbnail(String path, int size) {
+        Bitmap src = null, out = null;
+        try {
+            File f = new File(path);
+            if (!f.isFile()) return null;
+            if (Build.VERSION.SDK_INT >= 29) {
+                src = ThumbnailUtils.createVideoThumbnail(f, new Size(size, size), null);
+            } else {
+                src = ThumbnailUtils.createVideoThumbnail(path, MediaStore.Video.Thumbnails.MINI_KIND);
+            }
+            if (src == null) return null;
+            out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(out);
+            int w = src.getWidth(), h = src.getHeight(), s = Math.min(w, h);
+            Rect r = new Rect((w - s) / 2, (h - s) / 2, (w - s) / 2 + s, (h - s) / 2 + s);
+            canvas.drawBitmap(src, r, new Rect(0, 0, size, size), new Paint(Paint.FILTER_BITMAP_FLAG));
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(size * size * 4);
+            out.copyPixelsToBuffer(buf);
+            return buf.array();
+        } catch (Exception | OutOfMemoryError e) {
+            return null;
+        } finally {
+            if (src != null) src.recycle();
+            if (out != null) out.recycle();
+        }
     }
 
     private static String mimeFor(String path) {

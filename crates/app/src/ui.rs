@@ -2153,11 +2153,22 @@ fn draw_entry_icon(
         return;
     }
     if use_thumbs
-        && entry.kind == EntryKind::Image
+        && matches!(entry.kind, EntryKind::Image | EntryKind::Video)
         && entry.path.starts_with('/')
-        && let Some(uv) = thumbs.uv(r, &entry.path)
+        && let Some(uv) = thumbs.uv(r, &entry.path, entry.kind == EntryKind::Video)
     {
         batch.image(Rect::new(x, y, s, s), uv, 3.0 * d, 1.0);
+        if entry.kind == EntryKind::Video {
+            // Subtle dark badge + play triangle in the bottom-right corner so videos stand out.
+            let bw = 22.0 * d;
+            let bh = 14.0 * d;
+            let bx = x + s - bw - 3.0 * d;
+            let by = y + s - bh - 3.0 * d;
+            batch.rect(Rect::new(bx, by, bw, bh), Rgba::hex(0x000000).with_alpha(0.72), 2.0 * d);
+            let em = 8.5 * d;
+            let tw = r.measure("VID", em, bw, Weight::Bold);
+            r.text(gl, batch, "VID", bx + (bw - tw) / 2.0, by + bh / 2.0 + r.ascent(em) / 2.0 - 0.5 * d, em, bw, accent, Weight::Bold);
+        }
         return;
     }
     batch.rect(Rect::new(x, y, s, s), Rgba::hex(0x161616), 3.0 * d);
