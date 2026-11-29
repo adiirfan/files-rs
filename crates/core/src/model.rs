@@ -259,6 +259,8 @@ pub enum NavTarget {
     Category(Category),
     /// Local Trash folder (~/.files-rs-trash).
     Trash,
+    /// Shared Zero-Knowledge Encrypted Private Vault (/.HoloVault).
+    Vault { path: String },
     /// A real directory on a local volume or remote share/cloud.
     Directory { backend: BackendId, path: String },
     /// Virtual listing inside a local .zip archive.

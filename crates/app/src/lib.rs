@@ -4,6 +4,7 @@
 mod bridge;
 mod thumbs;
 mod ui;
+mod vault_mgr;
 mod worker;
 
 pub(crate) use holo_platform::{gl_surface, refresh, render, update, vsync};
@@ -107,7 +108,10 @@ fn android_main(app: AndroidApp) {
                         sched.request_redraw();
                     }
                     MainEvent::Pause => visible = false,
-                    MainEvent::Stop => visible = false,
+                    MainEvent::Stop => {
+                        visible = false;
+                        ui.on_background(&app);
+                    }
                     MainEvent::RedrawNeeded { .. } => {
                         let now = Instant::now();
                         if gfx.as_ref().is_some_and(GlSurface::has_surface) {
@@ -165,6 +169,10 @@ fn android_main(app: AndroidApp) {
         }
         if let Some(uri) = bridge::take_oauth_callback() {
             ui.on_oauth_callback(&uri);
+            sched.request_redraw();
+        }
+        if let Some(bio) = bridge::take_vault_bio() {
+            ui.on_vault_bio(&app, bio);
             sched.request_redraw();
         }
         if update::take_changed() {

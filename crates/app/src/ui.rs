@@ -27,8 +27,9 @@ use holo_platform::holo::{self, BAR, BLACK, DIVIDER, PLACEHOLDER, ROW_LINE, TEXT
 use holo_platform::render::Renderer;
 use holo_platform::update;
 
-use crate::bridge;
+use crate::bridge::{self, VaultBioResult};
 use crate::thumbs::ThumbLoader;
+use crate::vault_mgr;
 use crate::worker::{Job, JobEvent, VfsWorker};
 
 const POPUP_BG: u32 = 0x1C1C1C;
@@ -83,12 +84,30 @@ enum Dialog {
     },
     #[allow(dead_code)]
     ConfirmDeleteConn(String),
+    VaultSetup {
+        active_field: usize,
+        pwd: String,
+        confirm: String,
+    },
+    VaultUnlock {
+        pwd: String,
+        has_bio: bool,
+    },
+    VaultChangePwd {
+        active_field: usize,
+        old_pwd: String,
+        new_pwd: String,
+    },
 }
 
 #[derive(Clone, Debug)]
 enum TextInputKind {
     NewFolder,
     Rename(Entry),
+    CompressZip {
+        dest_dir: String,
+        items: Vec<Entry>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -112,6 +131,7 @@ enum Hit {
     // Browse Home hits
     PermBanner,
     HomeStorageCard,
+    HomeVaultCard,
     HomeCategory(Category),
     HomeLargeFiles,
     HomeRecent(usize),
@@ -122,6 +142,7 @@ enum Hit {
     // Sidebar hits
     SideBrowse,
     SideVolume(usize),
+    SideVault,
     SideTrash,
     SideAddShare,
     SideShare(usize),
@@ -155,6 +176,7 @@ pub struct FilesUi {
 
     search_focused: bool,
     dialog: Option<Dialog>,
+    dialog_error: Option<String>,
     toast: Option<(String, Instant)>,
 
     metrics: Option<LayoutMetrics>,
@@ -165,6 +187,8 @@ pub struct FilesUi {
     in_content_touch: bool,
     touch_down_pos: Option<(f32, f32)>,
     edge_open_armed: bool,
+    pending_vault_import: Option<Vec<Entry>>,
+    external_vault_view: bool,
 }
 
 impl FilesUi {
@@ -181,7 +205,7 @@ impl FilesUi {
         let connections = files_vfs::load_connections(&data_dir);
         let has_permission = bridge::has_storage_permission(app);
         let volumes = bridge::storage_volumes(app);
-        let worker = VfsWorker::spawn();
+        let worker = VfsWorker::spawn(app);
 
         let mut browser = BrowserState::default();
         browser.favorites = favorites;
@@ -204,6 +228,7 @@ impl FilesUi {
             content_scroller: Scroller::new(8.0 * density, density),
             search_focused: false,
             dialog: None,
+            dialog_error: None,
             toast: None,
             metrics: None,
             pressed: None,
@@ -213,12 +238,17 @@ impl FilesUi {
             in_content_touch: false,
             touch_down_pos: None,
             edge_open_armed: false,
+            pending_vault_import: None,
+            external_vault_view: false,
         };
         ui.refresh_home();
         ui
     }
 
     pub fn on_resume(&mut self, app: &AndroidApp) {
+        self.external_vault_view = false;
+        let in_vault = matches!(self.browser.current, NavTarget::Vault { .. }) && vault_mgr::is_unlocked();
+        bridge::set_secure_screen(app, in_vault);
         let perm = bridge::has_storage_permission(app);
         self.volumes = bridge::storage_volumes(app);
         if perm != self.has_permission {
@@ -226,6 +256,109 @@ impl FilesUi {
             self.refresh_home();
             if self.browser.current != NavTarget::BrowseHome && self.browser.current != NavTarget::Settings {
                 self.reload_current();
+            }
+        }
+    }
+
+    pub fn on_background(&mut self, app: &AndroidApp) {
+        if vault_mgr::is_unlocked() && !self.external_vault_view && !bridge::is_biometric_prompt_active(app) {
+            self.lock_vault(app, false);
+        }
+    }
+
+    fn lock_vault(&mut self, app: &AndroidApp, show_toast: bool) {
+        vault_mgr::lock();
+        self.pending_vault_import = None;
+        bridge::set_secure_screen(app, false);
+        if matches!(self.browser.current, NavTarget::Vault { .. }) {
+            self.browser.history.retain(|t| !matches!(t, NavTarget::Vault { .. }));
+            self.browser.current = NavTarget::BrowseHome;
+            self.browser.select_mode = false;
+            self.browser.selected.clear();
+            self.browser.query.clear();
+            self.content_scroller.reset();
+            self.refresh_home();
+        }
+        if show_toast {
+            self.toast("Private Vault locked");
+        }
+    }
+
+    fn open_or_unlock_vault(&mut self, app: &AndroidApp) {
+        if !self.has_permission {
+            self.toast("Allow All Files Access first");
+            bridge::request_storage_permission(app);
+            return;
+        }
+        if vault_mgr::is_unlocked() {
+            if let Some(items) = self.pending_vault_import.take() {
+                self.submit_vault_import(items, "/".into());
+            } else {
+                self.navigate(app, NavTarget::Vault { path: "/".into() });
+            }
+            return;
+        }
+        let root = self.primary_root();
+        if !vault_mgr::vault_exists(&root) {
+            self.dialog = Some(Dialog::VaultSetup {
+                active_field: 0,
+                pwd: String::new(),
+                confirm: String::new(),
+            });
+            bridge::clear_text(app);
+            bridge::show_keyboard(app, true);
+        } else if bridge::has_vault_biometric(app) {
+            bridge::unlock_vault_biometric(app);
+        } else {
+            self.dialog = Some(Dialog::VaultUnlock {
+                pwd: String::new(),
+                has_bio: false,
+            });
+            bridge::clear_text(app);
+            bridge::show_keyboard(app, true);
+        }
+    }
+
+    fn submit_vault_import(&mut self, items: Vec<Entry>, dest_vdir: String) {
+        if items.is_empty() {
+            return;
+        }
+        self.worker.submit(Job::VaultImport {
+            items,
+            dest_vdir,
+            delete_source: true,
+        });
+    }
+
+    pub fn on_vault_bio(&mut self, app: &AndroidApp, res: VaultBioResult) {
+        match res {
+            VaultBioResult::Enrolled => {
+                self.toast("Fingerprint unlock enabled");
+            }
+            VaultBioResult::Unlocked(raw_key) => {
+                self.dialog = None;
+                bridge::show_keyboard(app, false);
+                self.worker.submit(Job::VaultUnlockRawKey {
+                    storage_root: self.primary_root(),
+                    raw_key,
+                });
+            }
+            VaultBioResult::UsePassword(msg) => {
+                if !msg.is_empty() {
+                    self.toast(msg);
+                }
+                self.dialog = Some(Dialog::VaultUnlock {
+                    pwd: String::new(),
+                    has_bio: bridge::has_vault_biometric(app),
+                });
+                bridge::clear_text(app);
+                bridge::show_keyboard(app, true);
+            }
+            VaultBioResult::Cancelled(msg) => {
+                if !msg.is_empty() {
+                    self.toast(msg);
+                }
+                self.pending_vault_import = None;
             }
         }
     }
@@ -268,6 +401,7 @@ impl FilesUi {
         self.search_focused = false;
         bridge::show_keyboard(app, false);
         bridge::clear_text(app);
+        bridge::set_secure_screen(app, matches!(target, NavTarget::Vault { .. }));
         self.browser.navigate(target);
         self.content_scroller.reset();
         self.reload_current();
@@ -297,7 +431,7 @@ impl FilesUi {
         }
     }
 
-    pub fn poll_worker(&mut self, _app: &AndroidApp) -> bool {
+    pub fn poll_worker(&mut self, app: &AndroidApp) -> bool {
         let events = self.worker.drain_events();
         if events.is_empty() {
             return false;
@@ -321,6 +455,33 @@ impl FilesUi {
                 JobEvent::HomeScanned { stats, recent } => {
                     self.stats = stats;
                     self.recent = recent;
+                }
+                JobEvent::VaultUnlocked { created, used_password } => {
+                    self.dialog = None;
+                    self.dialog_error = None;
+                    bridge::show_keyboard(app, false);
+                    if let Some(items) = self.pending_vault_import.take() {
+                        self.submit_vault_import(items, "/".into());
+                    } else {
+                        self.navigate(app, NavTarget::Vault { path: "/".into() });
+                    }
+                    if created {
+                        self.toast("Private Vault created");
+                    } else {
+                        self.toast("Private Vault unlocked");
+                    }
+                    if used_password && bridge::can_use_biometrics(app) && !bridge::has_vault_biometric(app) {
+                        if let Some(mk) = vault_mgr::master_key_bytes() {
+                            bridge::enroll_vault_biometric(app, &mk);
+                        }
+                    }
+                }
+                JobEvent::VaultAuthFailed(err) => {
+                    self.dialog_error = Some(err.clone());
+                    self.toast(err);
+                    if matches!(self.dialog, Some(Dialog::VaultUnlock { .. } | Dialog::VaultSetup { .. } | Dialog::VaultChangePwd { .. })) {
+                        bridge::show_keyboard(app, true);
+                    }
                 }
                 JobEvent::OpDone { message, refresh } => {
                     self.toast(message);
@@ -420,6 +581,7 @@ impl FilesUi {
     pub fn back(&mut self, app: &AndroidApp, now: Instant) -> bool {
         if self.dialog.is_some() {
             self.dialog = None;
+            self.dialog_error = None;
             bridge::show_keyboard(app, false);
             return true;
         }
@@ -443,6 +605,7 @@ impl FilesUi {
             return true;
         }
         if self.browser.go_up_or_back().is_some() {
+            bridge::set_secure_screen(app, matches!(self.browser.current, NavTarget::Vault { .. }));
             self.content_scroller.reset();
             self.reload_current();
             return true;
@@ -452,12 +615,30 @@ impl FilesUi {
 
     pub fn on_text(&mut self, text: &str) {
         if let Some(dialog) = self.dialog.as_mut() {
+            self.dialog_error = None;
             match dialog {
                 Dialog::TextInput { value, .. } => {
                     *value = text.to_string();
                 }
                 Dialog::AddConnection { active_field, fields, .. } => {
                     fields[*active_field] = text.to_string();
+                }
+                Dialog::VaultSetup { active_field, pwd, confirm } => {
+                    if *active_field == 0 {
+                        *pwd = text.to_string();
+                    } else {
+                        *confirm = text.to_string();
+                    }
+                }
+                Dialog::VaultUnlock { pwd, .. } => {
+                    *pwd = text.to_string();
+                }
+                Dialog::VaultChangePwd { active_field, old_pwd, new_pwd } => {
+                    if *active_field == 0 {
+                        *old_pwd = text.to_string();
+                    } else {
+                        *new_pwd = text.to_string();
+                    }
                 }
                 _ => {}
             }
@@ -485,12 +666,87 @@ impl FilesUi {
                         self.submit_add_connection(app, protocol, &fields);
                     }
                 }
+                Dialog::VaultSetup { active_field, pwd, confirm } => {
+                    if active_field == 0 {
+                        self.dialog = Some(Dialog::VaultSetup { active_field: 1, pwd, confirm: confirm.clone() });
+                        bridge::set_text(app, &confirm);
+                    } else {
+                        self.submit_vault_setup(app, &pwd, &confirm);
+                    }
+                }
+                Dialog::VaultUnlock { pwd, .. } => {
+                    self.submit_vault_unlock(app, &pwd);
+                }
+                Dialog::VaultChangePwd { active_field, old_pwd, new_pwd } => {
+                    if active_field == 0 {
+                        self.dialog = Some(Dialog::VaultChangePwd { active_field: 1, old_pwd, new_pwd: new_pwd.clone() });
+                        bridge::set_text(app, &new_pwd);
+                    } else {
+                        self.submit_vault_change_pwd(app, &old_pwd, &new_pwd);
+                    }
+                }
                 _ => {}
             }
         } else if self.search_focused {
             self.search_focused = false;
             bridge::show_keyboard(app, false);
         }
+    }
+
+    fn submit_vault_setup(&mut self, app: &AndroidApp, pwd: &str, confirm: &str) {
+        if pwd.len() < 4 {
+            let msg = "Password must be at least 4 characters";
+            self.dialog_error = Some(msg.into());
+            self.toast(msg);
+            return;
+        }
+        if pwd != confirm {
+            let msg = "Passwords do not match";
+            self.dialog_error = Some(msg.into());
+            self.toast(msg);
+            return;
+        }
+        self.dialog = None;
+        self.dialog_error = None;
+        bridge::show_keyboard(app, false);
+        self.toast("Creating encrypted Private Vault…");
+        self.worker.submit(Job::VaultCreate {
+            storage_root: self.primary_root(),
+            password: pwd.to_string(),
+        });
+    }
+
+    fn submit_vault_unlock(&mut self, app: &AndroidApp, pwd: &str) {
+        if pwd.is_empty() {
+            let msg = "Enter your vault password";
+            self.dialog_error = Some(msg.into());
+            self.toast(msg);
+            return;
+        }
+        self.dialog_error = None;
+        bridge::show_keyboard(app, false);
+        self.toast("Unlocking Private Vault…");
+        self.worker.submit(Job::VaultUnlockPassword {
+            storage_root: self.primary_root(),
+            password: pwd.to_string(),
+        });
+    }
+
+    fn submit_vault_change_pwd(&mut self, app: &AndroidApp, old_pwd: &str, new_pwd: &str) {
+        if new_pwd.len() < 4 {
+            let msg = "New password must be at least 4 characters";
+            self.dialog_error = Some(msg.into());
+            self.toast(msg);
+            return;
+        }
+        self.dialog = None;
+        self.dialog_error = None;
+        bridge::show_keyboard(app, false);
+        self.toast("Updating vault password…");
+        self.worker.submit(Job::VaultChangePassword {
+            old_password: old_pwd.to_string(),
+            new_password: new_pwd.to_string(),
+        });
     }
 
     fn submit_text_input(&mut self, app: &AndroidApp, value: &str, kind: TextInputKind) {
@@ -502,7 +758,12 @@ impl FilesUi {
         bridge::show_keyboard(app, false);
         match kind {
             TextInputKind::NewFolder => {
-                if let NavTarget::Directory { backend, path } = &self.browser.current {
+                if let NavTarget::Vault { path } = &self.browser.current {
+                    self.worker.submit(Job::VaultMkdir {
+                        parent: path.clone(),
+                        name: name.to_string(),
+                    });
+                } else if let NavTarget::Directory { backend, path } = &self.browser.current {
                     self.worker.submit(Job::Mkdir {
                         backend: backend.clone(),
                         path: join_path(path, name),
@@ -518,15 +779,31 @@ impl FilesUi {
                 }
             }
             TextInputKind::Rename(entry) => {
-                let backend = self.active_backend();
-                let parent = files_core::browser::parent_path(&entry.path).unwrap_or_default();
-                let new_path = join_path(&parent, name);
-                self.worker.submit(Job::Rename {
-                    backend,
-                    from: entry.path,
-                    to: new_path,
-                    connections: self.connections.clone(),
-                });
+                if let Some(vid) = vault_mgr::strip_vault_id(&entry.path) {
+                    self.worker.submit(Job::VaultRename {
+                        id: vid.to_string(),
+                        new_name: name.to_string(),
+                    });
+                } else {
+                    let backend = self.active_backend();
+                    let parent = files_core::browser::parent_path(&entry.path).unwrap_or_default();
+                    let new_path = join_path(&parent, name);
+                    self.worker.submit(Job::Rename {
+                        backend,
+                        from: entry.path,
+                        to: new_path,
+                        connections: self.connections.clone(),
+                    });
+                }
+            }
+            TextInputKind::CompressZip { dest_dir, items } => {
+                let fname = if name.to_ascii_lowercase().ends_with(".zip") {
+                    name.to_string()
+                } else {
+                    format!("{name}.zip")
+                };
+                let dest_zip = join_path(&dest_dir, &fname);
+                self.worker.submit(Job::CompressZip { items, dest_zip });
             }
         }
     }
@@ -575,6 +852,14 @@ impl FilesUi {
             NavTarget::BrowseHome => "Browse".into(),
             NavTarget::Category(c) => c.label().into(),
             NavTarget::Trash => "Trash".into(),
+            NavTarget::Vault { path } => {
+                let trimmed = path.trim_matches('/');
+                if trimmed.is_empty() {
+                    "Private Vault".into()
+                } else {
+                    trimmed.rsplit_once('/').map_or(trimmed, |(_, n)| n).to_string()
+                }
+            }
             NavTarget::Settings => "Files settings".into(),
             NavTarget::Archive { zip_path } => zip_path.rsplit_once('/').map_or(zip_path.clone(), |(_, n)| n.to_string()),
             NavTarget::Directory { backend, path } => {
@@ -871,7 +1156,14 @@ impl FilesUi {
         if ly >= cy && ly < cy + card_h {
             return Some(Hit::HomeStorageCard);
         }
-        cy += card_h + 18.0 * d;
+        cy += card_h + 10.0 * d;
+
+        // Private Vault card
+        let vault_h = 58.0 * d;
+        if ly >= cy && ly < cy + vault_h {
+            return Some(Hit::HomeVaultCard);
+        }
+        cy += vault_h + 18.0 * d;
 
         // CATEGORIES section header (28dp) + 2-column grid of 8 categories (4 rows of 62dp + 8dp gap)
         cy += 28.0 * d;
@@ -934,6 +1226,10 @@ impl FilesUi {
             }
             cy += row_h;
         }
+        if ly >= cy && ly < cy + row_h {
+            return Some(Hit::SideVault);
+        }
+        cy += row_h;
         if ly >= cy && ly < cy + row_h {
             return Some(Hit::SideTrash);
         }
@@ -1002,7 +1298,14 @@ impl FilesUi {
                 }
             }
             Hit::HeaderRight => {
-                if self.browser.current == NavTarget::Trash {
+                if matches!(self.browser.current, NavTarget::Vault { .. }) {
+                    self.lock_vault(app, true);
+                } else if let NavTarget::Archive { zip_path } = &self.browser.current {
+                    let archive_path = zip_path.clone();
+                    let dest_dir = archive_extract_dir(&archive_path);
+                    self.toast("Extracting archive…");
+                    self.worker.submit(Job::ExtractArchive { archive_path, dest_dir });
+                } else if self.browser.current == NavTarget::Trash {
                     self.worker.submit(Job::EmptyTrash { local_root: self.primary_root() });
                 } else if self.browser.current != NavTarget::Settings {
                     self.navigate(app, NavTarget::Settings);
@@ -1013,14 +1316,35 @@ impl FilesUi {
                 self.browser.selected.clear();
             }
             Hit::SelCopy => {
-                let n = self.browser.stage_clipboard(ClipMode::Copy, self.active_backend());
-                self.toast(format!("{n} item(s) copied — pick destination & Paste"));
+                if matches!(self.browser.current, NavTarget::Vault { .. }) {
+                    let ids: Vec<String> = self
+                        .browser
+                        .selected_entries()
+                        .into_iter()
+                        .filter_map(|e| vault_mgr::strip_vault_id(&e.path).map(String::from))
+                        .collect();
+                    self.browser.select_mode = false;
+                    self.browser.selected.clear();
+                    if !ids.is_empty() {
+                        let fb = join_path(&self.primary_root(), "Download");
+                        self.worker.submit(Job::VaultExport { ids, fallback_dir: fb, remove_from_vault: true });
+                    }
+                } else {
+                    let n = self.browser.stage_clipboard(ClipMode::Copy, self.active_backend());
+                    self.toast(format!("{n} item(s) copied — pick destination & Paste"));
+                }
             }
             Hit::SelMove => {
+                if matches!(self.browser.current, NavTarget::Vault { .. }) {
+                    return;
+                }
                 let n = self.browser.stage_clipboard(ClipMode::Move, self.active_backend());
                 self.toast(format!("{n} item(s) cut — pick destination & Paste"));
             }
             Hit::SelShare => {
+                if matches!(self.browser.current, NavTarget::Vault { .. }) {
+                    return;
+                }
                 let paths: Vec<String> = self.browser.selected_entries().into_iter().filter(|e| !e.is_dir).map(|e| e.path).collect();
                 if paths.is_empty() || !bridge::share_files(app, &paths) {
                     self.toast("Select local files to share");
@@ -1030,10 +1354,20 @@ impl FilesUi {
             }
             Hit::SelDelete => {
                 let items = self.browser.selected_entries();
-                let backend = self.active_backend();
-                let use_trash = self.browser.current != NavTarget::Trash && matches!(backend, BackendId::Local(_));
                 self.browser.select_mode = false;
                 self.browser.selected.clear();
+                if matches!(self.browser.current, NavTarget::Vault { .. }) {
+                    let ids: Vec<String> = items
+                        .into_iter()
+                        .filter_map(|e| vault_mgr::strip_vault_id(&e.path).map(String::from))
+                        .collect();
+                    if !ids.is_empty() {
+                        self.worker.submit(Job::VaultDelete { ids });
+                    }
+                    return;
+                }
+                let backend = self.active_backend();
+                let use_trash = self.browser.current != NavTarget::Trash && matches!(backend, BackendId::Local(_));
                 self.worker.submit(Job::Delete {
                     backend,
                     items,
@@ -1061,6 +1395,19 @@ impl FilesUi {
             }
             Hit::ClipPaste => {
                 let Some(clip) = self.browser.clipboard.take() else { return };
+                if let NavTarget::Vault { path } = &self.browser.current {
+                    if matches!(clip.source, BackendId::Local(_)) {
+                        self.worker.submit(Job::VaultImport {
+                            items: clip.items,
+                            dest_vdir: path.clone(),
+                            delete_source: clip.mode == ClipMode::Move,
+                        });
+                    } else {
+                        self.browser.clipboard = Some(clip);
+                        self.toast("Only local files can be moved into Private Vault");
+                    }
+                    return;
+                }
                 let (dst, dst_dir) = match &self.browser.current {
                     NavTarget::Directory { backend, path } => (backend.clone(), path.clone()),
                     _ => {
@@ -1078,7 +1425,26 @@ impl FilesUi {
                     connections: self.connections.clone(),
                 });
             }
-            Hit::BottomNew => self.dialog = Some(Dialog::NewMenu),
+            Hit::BottomNew => {
+                if self.browser.select_mode
+                    && !matches!(self.browser.current, NavTarget::Vault { .. } | NavTarget::Trash)
+                    && matches!(self.active_backend(), BackendId::Local(_))
+                {
+                    let items = self.browser.selected_entries();
+                    self.browser.select_mode = false;
+                    self.browser.selected.clear();
+                    if !items.is_empty() {
+                        if vault_mgr::is_unlocked() {
+                            self.submit_vault_import(items, "/".into());
+                        } else {
+                            self.pending_vault_import = Some(items);
+                            self.open_or_unlock_vault(app);
+                        }
+                    }
+                } else {
+                    self.dialog = Some(Dialog::NewMenu);
+                }
+            }
             Hit::BottomSelect => {
                 if self.browser.select_mode {
                     self.browser.select_mode = false;
@@ -1090,9 +1456,21 @@ impl FilesUi {
                 }
             }
             Hit::BottomView => {
-                self.settings.view = self.settings.view.toggle();
-                self.save_settings();
-                self.content_scroller.reset();
+                if self.browser.select_mode
+                    && !matches!(self.browser.current, NavTarget::Vault { .. } | NavTarget::Trash | NavTarget::Archive { .. })
+                    && matches!(self.active_backend(), BackendId::Local(_))
+                {
+                    let items = self.browser.selected_entries();
+                    self.browser.select_mode = false;
+                    self.browser.selected.clear();
+                    if !items.is_empty() {
+                        self.prompt_compress_zip(app, items);
+                    }
+                } else {
+                    self.settings.view = self.settings.view.toggle();
+                    self.save_settings();
+                    self.content_scroller.reset();
+                }
             }
             Hit::BottomSort => {
                 self.dialog = Some(Dialog::SortMenu);
@@ -1102,6 +1480,7 @@ impl FilesUi {
                 let root = self.primary_root();
                 self.navigate(app, NavTarget::Directory { backend: BackendId::Local(root.clone()), path: root });
             }
+            Hit::HomeVaultCard => self.open_or_unlock_vault(app),
             Hit::HomeCategory(c) => self.navigate(app, NavTarget::Category(c)),
             Hit::HomeLargeFiles => self.navigate(app, NavTarget::Category(Category::LargeFiles)),
             Hit::HomeRecent(i) => {
@@ -1134,6 +1513,10 @@ impl FilesUi {
                 if let Some(v) = self.volumes.get(i).cloned() {
                     self.navigate(app, NavTarget::Directory { backend: BackendId::Local(v.root_path.clone()), path: v.root_path });
                 }
+            }
+            Hit::SideVault => {
+                self.close_sidebar(now);
+                self.open_or_unlock_vault(app);
             }
             Hit::SideTrash => self.navigate(app, NavTarget::Trash),
             Hit::SideAddShare => {
@@ -1176,12 +1559,35 @@ impl FilesUi {
     }
 
     fn open_entry(&mut self, app: &AndroidApp, entry: Entry) {
+        if let Some(vid) = vault_mgr::strip_vault_id(&entry.path) {
+            if entry.is_dir {
+                if let Some(vp) = vault_mgr::virtual_path_for_id(vid) {
+                    self.navigate(app, NavTarget::Vault { path: vp });
+                }
+                return;
+            }
+            self.external_vault_view = true;
+            let ok = if matches!(entry.kind, EntryKind::Video | EntryKind::Audio) {
+                if let Some((url, mime)) = vault_mgr::register_http_stream(vid) {
+                    bridge::open_vault_url(app, &url, &mime)
+                } else {
+                    false
+                }
+            } else {
+                bridge::open_vault_pipe(app, vid, &entry.name, &entry.mime)
+            };
+            if !ok {
+                self.external_vault_view = false;
+                self.toast("No app found to open this vault file");
+            }
+            return;
+        }
         if entry.is_dir {
             let backend = self.active_backend();
             self.navigate(app, NavTarget::Directory { backend, path: entry.path });
             return;
         }
-        if entry.name.to_ascii_lowercase().ends_with(".zip") && matches!(self.active_backend(), BackendId::Local(_)) {
+        if files_vfs::local::is_supported_archive(&entry.name) && matches!(self.active_backend(), BackendId::Local(_)) {
             self.navigate(app, NavTarget::Archive { zip_path: entry.path });
             return;
         }
@@ -1192,6 +1598,29 @@ impl FilesUi {
         } else {
             self.dialog = Some(Dialog::ItemMenu(entry));
         }
+    }
+
+    fn prompt_compress_zip(&mut self, app: &AndroidApp, items: Vec<Entry>) {
+        if items.is_empty() {
+            return;
+        }
+        let dest_dir = match &self.browser.current {
+            NavTarget::Directory { backend: BackendId::Local(_), path } => path.clone(),
+            _ => files_core::browser::parent_path(&items[0].path).unwrap_or_else(|| self.primary_root()),
+        };
+        let default_name = if items.len() == 1 {
+            let base = items[0].name.rsplit_once('.').map_or(items[0].name.as_str(), |(s, _)| s);
+            format!("{base}.zip")
+        } else {
+            "Archive.zip".into()
+        };
+        self.dialog = Some(Dialog::TextInput {
+            title: "COMPRESS TO ZIP".into(),
+            value: default_name.clone(),
+            kind: TextInputKind::CompressZip { dest_dir, items },
+        });
+        bridge::set_text(app, &default_name);
+        bridge::show_keyboard(app, true);
     }
 
     fn open_add_connection(&mut self, app: &AndroidApp, is_cloud: bool, protocol: Protocol) {
@@ -1206,18 +1635,45 @@ impl FilesUi {
         let d = m.d;
         let w = (320.0 * d).min(m.screen_w - 32.0 * d);
         let h = match &self.dialog {
-            Some(Dialog::NewMenu) => 3.0 * 52.0 * d + 2.0 * d,
+            Some(Dialog::NewMenu) => {
+                let rows = if matches!(self.browser.current, NavTarget::Vault { .. }) { 2 } else { 3 };
+                rows as f32 * 52.0 * d + 2.0 * d
+            }
             Some(Dialog::SortMenu) => 50.0 * d + (SortBy::ALL.len() as f32 + 1.0) * 48.0 * d + 2.0 * d,
             Some(Dialog::ItemMenu(e)) => {
-                let rows = if self.browser.current == NavTarget::Trash { 3 } else if e.name.to_ascii_lowercase().ends_with(".zip") { 7 } else { 6 };
+                let rows = if matches!(self.browser.current, NavTarget::Vault { .. }) {
+                    4
+                } else if self.browser.current == NavTarget::Trash {
+                    3
+                } else {
+                    let is_local = matches!(self.active_backend(), BackendId::Local(_));
+                    let is_arc = is_local && files_vfs::local::is_supported_archive(&e.name);
+                    // Open, Copy, Move, Rename, Fav, [Move to Vault, Compress to ZIP], [Extract], Delete
+                    6 + (if is_local { 2 } else { 0 }) + usize::from(is_arc)
+                };
                 56.0 * d + rows as f32 * 48.0 * d + 2.0 * d
             }
             Some(Dialog::TextInput { .. }) => 168.0 * d,
             Some(Dialog::AddConnection { .. }) => 430.0 * d,
             Some(Dialog::ConfirmDeleteConn(_)) => 140.0 * d,
+            Some(Dialog::VaultSetup { .. }) => if self.dialog_error.is_some() { 252.0 * d } else { 232.0 * d },
+            Some(Dialog::VaultUnlock { has_bio, .. }) => {
+                let base = if *has_bio { 222.0 } else { 174.0 };
+                (base + if self.dialog_error.is_some() { 20.0 } else { 0.0 }) * d
+            }
+            Some(Dialog::VaultChangePwd { .. }) => if self.dialog_error.is_some() { 252.0 * d } else { 232.0 * d },
             None => 0.0,
         };
-        let top_anchored = matches!(self.dialog, Some(Dialog::AddConnection { .. } | Dialog::TextInput { .. }));
+        let top_anchored = matches!(
+            self.dialog,
+            Some(
+                Dialog::AddConnection { .. }
+                    | Dialog::TextInput { .. }
+                    | Dialog::VaultSetup { .. }
+                    | Dialog::VaultUnlock { .. }
+                    | Dialog::VaultChangePwd { .. }
+            )
+        );
         let y = if top_anchored {
             m.insets.top + 12.0 * d
         } else {
@@ -1231,6 +1687,7 @@ impl FilesUi {
         let d = m.d;
         if !inside(r, x, y) {
             self.dialog = None;
+            self.dialog_error = None;
             bridge::show_keyboard(app, false);
             return;
         }
@@ -1239,6 +1696,26 @@ impl FilesUi {
             Dialog::NewMenu => {
                 let row = ((y - r.1) / (52.0 * d)).floor() as usize;
                 self.dialog = None;
+                if matches!(self.browser.current, NavTarget::Vault { .. }) {
+                    if row == 0 {
+                        self.dialog = Some(Dialog::TextInput {
+                            title: "NEW VAULT FOLDER".into(),
+                            value: String::new(),
+                            kind: TextInputKind::NewFolder,
+                        });
+                        bridge::clear_text(app);
+                        bridge::show_keyboard(app, true);
+                    } else {
+                        self.dialog = Some(Dialog::VaultChangePwd {
+                            active_field: 0,
+                            old_pwd: String::new(),
+                            new_pwd: String::new(),
+                        });
+                        bridge::clear_text(app);
+                        bridge::show_keyboard(app, true);
+                    }
+                    return;
+                }
                 match row {
                     0 => {
                         self.dialog = Some(Dialog::TextInput {
@@ -1286,6 +1763,36 @@ impl FilesUi {
                 }
                 let row = (ry / (48.0 * d)).floor() as usize;
                 self.dialog = None;
+                if matches!(self.browser.current, NavTarget::Vault { .. }) {
+                    let Some(vid) = vault_mgr::strip_vault_id(&entry.path).map(String::from) else {
+                        return;
+                    };
+                    match row {
+                        0 => self.open_entry(app, entry),
+                        1 => {
+                            let fb = join_path(&self.primary_root(), "Download");
+                            self.worker.submit(Job::VaultExport {
+                                ids: vec![vid],
+                                fallback_dir: fb,
+                                remove_from_vault: true,
+                            });
+                        }
+                        2 => {
+                            let initial = entry.name.clone();
+                            self.dialog = Some(Dialog::TextInput {
+                                title: "RENAME".into(),
+                                value: initial.clone(),
+                                kind: TextInputKind::Rename(entry),
+                            });
+                            bridge::set_text(app, &initial);
+                            bridge::show_keyboard(app, true);
+                        }
+                        _ => {
+                            self.worker.submit(Job::VaultDelete { ids: vec![vid] });
+                        }
+                    }
+                    return;
+                }
                 if self.browser.current == NavTarget::Trash {
                     match row {
                         0 => self.worker.submit(Job::RestoreTrash { local_root: self.primary_root(), path: entry.path }),
@@ -1300,56 +1807,89 @@ impl FilesUi {
                     }
                     return;
                 }
-                let is_zip = entry.name.to_ascii_lowercase().ends_with(".zip");
-                match row {
-                    0 => self.open_entry(app, entry),
-                    1 => {
-                        self.browser.clipboard = Some(files_core::model::Clipboard {
-                            mode: ClipMode::Copy,
-                            source: self.active_backend(),
-                            items: vec![entry],
-                        });
-                        self.toast("Copied — navigate & Paste");
-                    }
-                    2 => {
-                        self.browser.clipboard = Some(files_core::model::Clipboard {
-                            mode: ClipMode::Move,
-                            source: self.active_backend(),
-                            items: vec![entry],
-                        });
-                        self.toast("Cut — navigate & Paste");
-                    }
-                    3 => {
-                        let initial = entry.name.clone();
-                        self.dialog = Some(Dialog::TextInput {
-                            title: "RENAME".into(),
-                            value: initial.clone(),
-                            kind: TextInputKind::Rename(entry),
-                        });
-                        bridge::set_text(app, &initial);
-                        bridge::show_keyboard(app, true);
-                    }
-                    4 => {
-                        let added = self.browser.toggle_favorite(&entry.path);
-                        self.save_favorites();
-                        self.toast(if added { "Added to Favorites" } else { "Removed from Favorites" });
-                    }
-                    5 if is_zip => {
-                        let dest = entry.path.trim_end_matches(".zip").to_string();
-                        self.worker.submit(Job::ExtractZip { zip_path: entry.path, dest_dir: dest });
-                    }
-                    _ => {
-                        let backend = self.active_backend();
-                        let use_trash = matches!(backend, BackendId::Local(_));
-                        self.worker.submit(Job::Delete {
-                            backend,
-                            items: vec![entry],
-                            use_trash,
-                            local_root: self.primary_root(),
-                            connections: self.connections.clone(),
-                        });
-                    }
+                let is_local = matches!(self.active_backend(), BackendId::Local(_));
+                let is_arc = is_local && files_vfs::local::is_supported_archive(&entry.name);
+                let mut cur = 0usize;
+                if row == cur {
+                    self.open_entry(app, entry);
+                    return;
                 }
+                cur += 1;
+                if row == cur {
+                    self.browser.clipboard = Some(files_core::model::Clipboard {
+                        mode: ClipMode::Copy,
+                        source: self.active_backend(),
+                        items: vec![entry],
+                    });
+                    self.toast("Copied — navigate & Paste");
+                    return;
+                }
+                cur += 1;
+                if row == cur {
+                    self.browser.clipboard = Some(files_core::model::Clipboard {
+                        mode: ClipMode::Move,
+                        source: self.active_backend(),
+                        items: vec![entry],
+                    });
+                    self.toast("Cut — navigate & Paste");
+                    return;
+                }
+                cur += 1;
+                if row == cur {
+                    let initial = entry.name.clone();
+                    self.dialog = Some(Dialog::TextInput {
+                        title: "RENAME".into(),
+                        value: initial.clone(),
+                        kind: TextInputKind::Rename(entry),
+                    });
+                    bridge::set_text(app, &initial);
+                    bridge::show_keyboard(app, true);
+                    return;
+                }
+                cur += 1;
+                if row == cur {
+                    let added = self.browser.toggle_favorite(&entry.path);
+                    self.save_favorites();
+                    self.toast(if added { "Added to Favorites" } else { "Removed from Favorites" });
+                    return;
+                }
+                cur += 1;
+                if is_local {
+                    if row == cur {
+                        if vault_mgr::is_unlocked() {
+                            self.submit_vault_import(vec![entry], "/".into());
+                        } else {
+                            self.pending_vault_import = Some(vec![entry]);
+                            self.open_or_unlock_vault(app);
+                        }
+                        return;
+                    }
+                    cur += 1;
+                    if row == cur {
+                        self.prompt_compress_zip(app, vec![entry]);
+                        return;
+                    }
+                    cur += 1;
+                }
+                if is_arc {
+                    if row == cur {
+                        let dest_dir = archive_extract_dir(&entry.path);
+                        self.toast("Extracting archive…");
+                        self.worker.submit(Job::ExtractArchive { archive_path: entry.path, dest_dir });
+                        return;
+                    }
+                    cur += 1;
+                }
+                let _ = cur;
+                let backend = self.active_backend();
+                let use_trash = matches!(backend, BackendId::Local(_));
+                self.worker.submit(Job::Delete {
+                    backend,
+                    items: vec![entry],
+                    use_trash,
+                    local_root: self.primary_root(),
+                    connections: self.connections.clone(),
+                });
             }
             Dialog::TextInput { value, kind, .. } => {
                 if y >= r.1 + r.3 - 50.0 * d {
@@ -1403,6 +1943,60 @@ impl FilesUi {
                         self.toast("Connection removed");
                     }
                     self.dialog = None;
+                }
+            }
+            Dialog::VaultSetup { active_field: _, pwd, confirm } => {
+                if y >= r.1 + r.3 - 50.0 * d {
+                    if x >= r.0 + r.2 / 2.0 {
+                        self.submit_vault_setup(app, &pwd, &confirm);
+                    } else {
+                        self.dialog = None;
+                        self.pending_vault_import = None;
+                        bridge::show_keyboard(app, false);
+                    }
+                } else if y >= r.1 + 48.0 * d && y < r.1 + 110.0 * d {
+                    self.dialog = Some(Dialog::VaultSetup { active_field: 0, pwd: pwd.clone(), confirm });
+                    bridge::set_text(app, &pwd);
+                    bridge::show_keyboard(app, true);
+                } else if y >= r.1 + 110.0 * d && y < r.1 + 172.0 * d {
+                    self.dialog = Some(Dialog::VaultSetup { active_field: 1, pwd, confirm: confirm.clone() });
+                    bridge::set_text(app, &confirm);
+                    bridge::show_keyboard(app, true);
+                }
+            }
+            Dialog::VaultUnlock { pwd, has_bio } => {
+                if y >= r.1 + r.3 - 50.0 * d {
+                    if x >= r.0 + r.2 / 2.0 {
+                        self.submit_vault_unlock(app, &pwd);
+                    } else {
+                        self.dialog = None;
+                        self.pending_vault_import = None;
+                        bridge::show_keyboard(app, false);
+                    }
+                } else if has_bio && y >= r.1 + 116.0 * d && y < r.1 + 162.0 * d {
+                    self.dialog = None;
+                    bridge::show_keyboard(app, false);
+                    bridge::unlock_vault_biometric(app);
+                } else {
+                    bridge::show_keyboard(app, true);
+                }
+            }
+            Dialog::VaultChangePwd { active_field: _, old_pwd, new_pwd } => {
+                if y >= r.1 + r.3 - 50.0 * d {
+                    if x >= r.0 + r.2 / 2.0 {
+                        self.submit_vault_change_pwd(app, &old_pwd, &new_pwd);
+                    } else {
+                        self.dialog = None;
+                        bridge::show_keyboard(app, false);
+                    }
+                } else if y >= r.1 + 48.0 * d && y < r.1 + 110.0 * d {
+                    self.dialog = Some(Dialog::VaultChangePwd { active_field: 0, old_pwd: old_pwd.clone(), new_pwd });
+                    bridge::set_text(app, &old_pwd);
+                    bridge::show_keyboard(app, true);
+                } else if y >= r.1 + 110.0 * d && y < r.1 + 172.0 * d {
+                    self.dialog = Some(Dialog::VaultChangePwd { active_field: 1, old_pwd, new_pwd: new_pwd.clone() });
+                    bridge::set_text(app, &new_pwd);
+                    bridge::show_keyboard(app, true);
                 }
             }
         }
@@ -1467,7 +2061,11 @@ impl FilesUi {
                 NavTarget::Directory { path, .. } => path.clone(),
                 NavTarget::Category(c) => format!("Category › {}", c.label()),
                 NavTarget::Trash => "Local Trash (tap item to restore)".into(),
-                NavTarget::Archive { zip_path } => format!("ZIP › {zip_path}"),
+                NavTarget::Vault { path } => format!("Encrypted Vault › {path}"),
+                NavTarget::Archive { zip_path } => {
+                    let kind = if zip_path.to_ascii_lowercase().ends_with(".rar") { "RAR" } else { "ZIP" };
+                    format!("{kind} › {zip_path}")
+                }
                 _ => String::new(),
             };
             let em = 12.0 * d;
@@ -1539,7 +2137,12 @@ impl FilesUi {
             batch.rect(Rect::new(bx, by, bw, bh), Rgba::hex(BAR), 0.0);
             batch.rect(Rect::new(bx, by, bw, 1.0 * d), Rgba::hex(DIVIDER), 0.0);
             let view_lbl = if self.settings.view == ViewMode::List { "GRID" } else { "LIST" };
-            let labels = ["+ NEW", "SELECT", view_lbl, "SORT"];
+            let can_local_sel = self.browser.select_mode
+                && !matches!(self.browser.current, NavTarget::Vault { .. } | NavTarget::Trash | NavTarget::Archive { .. })
+                && matches!(self.active_backend(), BackendId::Local(_));
+            let first_lbl = if can_local_sel { "+ VAULT" } else { "+ NEW" };
+            let third_lbl = if can_local_sel { "ZIP" } else { view_lbl };
+            let labels = [first_lbl, "SELECT", third_lbl, "SORT"];
             let part = bw / 4.0;
             let em = 12.0 * d;
             let base = by + bh / 2.0 + r.ascent(em) / 2.0 - 1.0 * d;
@@ -1548,7 +2151,7 @@ impl FilesUi {
                 if i > 0 {
                     batch.rect(Rect::new(lx, by + 12.0 * d, 1.0 * d, bh - 24.0 * d), Rgba::hex(ROW_LINE), 0.0);
                 }
-                let col = if i == 1 && self.browser.select_mode { accent } else { white };
+                let col = if ((i == 0 || i == 2) && can_local_sel) || (i == 1 && self.browser.select_mode) { accent } else { white };
                 let tw = r.measure_spaced(lbl, em, 0.5 * d, Weight::Medium);
                 r.text_spaced(gl, batch, lbl, lx + (part - tw) / 2.0, base, em, 0.5 * d, part - 8.0 * d, col, Weight::Medium);
             }
@@ -1577,17 +2180,48 @@ impl FilesUi {
             self.draw_dialog(gl, r, batch, m);
         }
 
-        // Toast
+        // Toast (positioned cleanly below keyboard-input dialogs so soft keyboard never hides it!)
         if let Some((msg, _)) = &self.toast {
             let em = 13.0 * d;
             let tw = r.measure(msg, em, m.screen_w - 64.0 * d, Weight::Regular);
             let bw = tw + 28.0 * d;
             let bh = 36.0 * d;
             let bx = (m.screen_w - bw) / 2.0;
-            let by = m.screen_h - m.insets.bottom - 72.0 * d;
+            let has_kb_dialog = matches!(
+                self.dialog,
+                Some(
+                    Dialog::AddConnection { .. }
+                        | Dialog::TextInput { .. }
+                        | Dialog::VaultSetup { .. }
+                        | Dialog::VaultUnlock { .. }
+                        | Dialog::VaultChangePwd { .. }
+                )
+            );
+            let by = if has_kb_dialog {
+                let dr = self.dialog_rect(m);
+                (dr.1 + dr.3 + 12.0 * d).min(m.screen_h * 0.52)
+            } else {
+                m.screen_h - m.insets.bottom - 72.0 * d
+            };
+            let is_err = self.dialog_error.is_some();
             batch.rect(Rect::new(bx, by, bw, bh), Rgba::hex(POPUP_BG), 2.0 * d);
-            batch.outline(Rect::new(bx, by, bw, bh), Rgba::hex(POPUP_BORDER), 2.0 * d, 1.0 * d);
-            r.text(gl, batch, msg, bx + 14.0 * d, by + bh / 2.0 + r.ascent(em) / 2.0 - 1.0 * d, em, tw + 2.0, white, Weight::Regular);
+            batch.outline(
+                Rect::new(bx, by, bw, bh),
+                if is_err { Rgba::hex(0xFF6B6B) } else { Rgba::hex(POPUP_BORDER) },
+                2.0 * d,
+                1.2 * d,
+            );
+            r.text(
+                gl,
+                batch,
+                msg,
+                bx + 14.0 * d,
+                by + bh / 2.0 + r.ascent(em) / 2.0 - 1.0 * d,
+                em,
+                tw + 2.0,
+                if is_err { Rgba::hex(0xFF8A8A) } else { white },
+                Weight::Regular,
+            );
         }
 
         self.sidebar_slide.is_some_and(|s| now < s.start + s.dur)
@@ -1612,10 +2246,15 @@ impl FilesUi {
             let txt = format!("{} selected", self.browser.selected.len());
             r.text(gl, batch, &txt, hx + 52.0 * d, cy + r.ascent(17.0 * d) / 2.0 - 1.0 * d, 17.0 * d, hw - 280.0 * d, white, Weight::Medium);
             let base = cy + r.ascent(12.0 * d) / 2.0 - 1.0 * d;
-            r.text_spaced(gl, batch, "COPY", hx + hw - 230.0 * d, base, 12.0 * d, 0.5 * d, 56.0 * d, accent, Weight::Bold);
-            r.text_spaced(gl, batch, "MOVE", hx + hw - 172.0 * d, base, 12.0 * d, 0.5 * d, 56.0 * d, white, Weight::Medium);
-            r.text_spaced(gl, batch, "SHARE", hx + hw - 114.0 * d, base, 12.0 * d, 0.5 * d, 56.0 * d, white, Weight::Medium);
-            r.text_spaced(gl, batch, "DEL", hx + hw - 52.0 * d, base, 12.0 * d, 0.5 * d, 44.0 * d, Rgba::hex(0xFF6B6B), Weight::Bold);
+            if matches!(self.browser.current, NavTarget::Vault { .. }) {
+                r.text_spaced(gl, batch, "RESTORE", hx + hw - 230.0 * d, base, 12.0 * d, 0.5 * d, 92.0 * d, accent, Weight::Bold);
+                r.text_spaced(gl, batch, "DEL", hx + hw - 52.0 * d, base, 12.0 * d, 0.5 * d, 44.0 * d, Rgba::hex(0xFF6B6B), Weight::Bold);
+            } else {
+                r.text_spaced(gl, batch, "COPY", hx + hw - 230.0 * d, base, 12.0 * d, 0.5 * d, 56.0 * d, accent, Weight::Bold);
+                r.text_spaced(gl, batch, "MOVE", hx + hw - 172.0 * d, base, 12.0 * d, 0.5 * d, 56.0 * d, white, Weight::Medium);
+                r.text_spaced(gl, batch, "SHARE", hx + hw - 114.0 * d, base, 12.0 * d, 0.5 * d, 56.0 * d, white, Weight::Medium);
+                r.text_spaced(gl, batch, "DEL", hx + hw - 52.0 * d, base, 12.0 * d, 0.5 * d, 44.0 * d, Rgba::hex(0xFF6B6B), Weight::Bold);
+            }
             return;
         }
 
@@ -1642,7 +2281,13 @@ impl FilesUi {
         let em = 19.0 * d;
         r.text(gl, batch, &title, tx, cy + r.ascent(em) / 2.0 - 1.0 * d, em, hw - (tx - hx) - 96.0 * d, white, Weight::Regular);
 
-        let right_lbl = if self.browser.current == NavTarget::Trash {
+        let in_vault = matches!(self.browser.current, NavTarget::Vault { .. });
+        let in_archive = matches!(self.browser.current, NavTarget::Archive { .. });
+        let right_lbl = if in_vault {
+            "LOCK"
+        } else if in_archive {
+            "EXTRACT"
+        } else if self.browser.current == NavTarget::Trash {
             "EMPTY"
         } else if self.browser.current == NavTarget::Settings {
             ""
@@ -1652,7 +2297,9 @@ impl FilesUi {
         if !right_lbl.is_empty() {
             let em = 11.5 * d;
             let rw = r.measure_spaced(right_lbl, em, 0.5 * d, Weight::Medium);
-            r.text_spaced(gl, batch, right_lbl, hx + hw - rw - 14.0 * d, cy + r.ascent(em) / 2.0 - 1.0 * d, em, 0.5 * d, 84.0 * d, quiet, Weight::Medium);
+            let highlight = in_vault || in_archive;
+            let rcol = if highlight { accent } else { quiet };
+            r.text_spaced(gl, batch, right_lbl, hx + hw - rw - 14.0 * d, cy + r.ascent(em) / 2.0 - 1.0 * d, em, 0.5 * d, 84.0 * d, rcol, if highlight { Weight::Bold } else { Weight::Medium });
         }
     }
 
@@ -1720,6 +2367,23 @@ impl FilesUi {
             draw_row(r, batch, cy, &v.name, &sub, &pct, active);
             cy += row_h;
         }
+        let vault_unlocked = vault_mgr::is_unlocked();
+        let vault_badge = if vault_unlocked { "OPEN" } else { "LOCK" };
+        let vault_sub = if vault_unlocked {
+            format!("Unlocked · {} item(s)", vault_mgr::entry_count())
+        } else {
+            "Encrypted · Fingerprint / Password".into()
+        };
+        draw_row(
+            r,
+            batch,
+            cy,
+            "Private Vault",
+            &vault_sub,
+            vault_badge,
+            matches!(self.browser.current, NavTarget::Vault { .. }),
+        );
+        cy += row_h;
         draw_row(r, batch, cy, "Trash", "Deleted local items", "", self.browser.current == NavTarget::Trash);
         cy += row_h + 10.0 * d;
 
@@ -1926,7 +2590,38 @@ impl FilesUi {
         batch.rect(Rect::new(m.content.0 + pad + 14.0 * d, cy + 40.0 * d, cw - 28.0 * d, 4.0 * d), Rgba::hex(ROW_LINE), 0.0);
         batch.rect(Rect::new(m.content.0 + pad + 14.0 * d, cy + 40.0 * d, (cw - 28.0 * d) * ratio, 4.0 * d), accent, 0.0);
         r.text(gl, batch, "Open sidebar for SD, LAN Shares & Cloud Drives", m.content.0 + pad + 14.0 * d, cy + 62.0 * d, 11.5 * d, cw - 28.0 * d, quiet, Weight::Regular);
-        cy += card_h + 18.0 * d;
+        cy += card_h + 10.0 * d;
+
+        // Shared Encrypted Private Vault Card
+        let vault_h = 58.0 * d;
+        let vault_open = vault_mgr::is_unlocked();
+        batch.rect(Rect::new(m.content.0 + pad, cy, cw, vault_h), Rgba::hex(CARD_BG), 2.0 * d);
+        batch.outline(Rect::new(m.content.0 + pad, cy, cw, vault_h), if vault_open { accent } else { Rgba::hex(ROW_LINE) }, 2.0 * d, 1.0 * d);
+        let b_s = 34.0 * d;
+        let bx = m.content.0 + pad + 10.0 * d;
+        let by = cy + (vault_h - b_s) / 2.0;
+        batch.rect(Rect::new(bx, by, b_s, b_s), accent.with_alpha(0.16), 3.0 * d);
+        batch.outline(Rect::new(bx, by, b_s, b_s), accent.with_alpha(0.75), 3.0 * d, 1.0 * d);
+        // Geometric padlock icon (shackle + body)
+        batch.outline(Rect::new(bx + 11.0 * d, by + 7.0 * d, 12.0 * d, 11.0 * d), accent, 5.0 * d, 2.0 * d);
+        batch.rect(Rect::new(bx + 9.0 * d, by + 15.0 * d, 16.0 * d, 12.0 * d), accent, 2.0 * d);
+        r.text(gl, batch, "Private Vault", bx + b_s + 12.0 * d, cy + 25.0 * d, 14.5 * d, cw - 140.0 * d, white, Weight::Medium);
+        let v_sub = if vault_open {
+            format!("Unlocked · {} encrypted item(s)", vault_mgr::entry_count())
+        } else {
+            "Fingerprint & XChaCha20 encrypted".into()
+        };
+        r.text(gl, batch, &v_sub, bx + b_s + 12.0 * d, cy + 44.0 * d, 11.5 * d, cw - 140.0 * d, quiet, Weight::Regular);
+        let pill_txt = if vault_open { "OPEN" } else { "LOCKED" };
+        let pw = r.measure(pill_txt, 10.5 * d, 72.0 * d, Weight::Bold) + 16.0 * d;
+        let ph = 24.0 * d;
+        let px = m.content.0 + pad + cw - pw - 10.0 * d;
+        let py = cy + (vault_h - ph) / 2.0;
+        batch.rect(Rect::new(px, py, pw, ph), accent.with_alpha(if vault_open { 0.24 } else { 0.12 }), 2.0 * d);
+        batch.outline(Rect::new(px, py, pw, ph), accent.with_alpha(0.75), 2.0 * d, 1.0 * d);
+        let tw = r.measure(pill_txt, 10.5 * d, pw, Weight::Bold);
+        r.text(gl, batch, pill_txt, px + (pw - tw) / 2.0, py + ph / 2.0 + r.ascent(10.5 * d) / 2.0 - 0.5 * d, 10.5 * d, pw, accent, Weight::Bold);
+        cy += vault_h + 18.0 * d;
 
         // CATEGORIES
         r.text_spaced(gl, batch, "CATEGORIES", m.content.0 + pad, cy + 16.0 * d, 12.0 * d, 0.6 * d, cw, accent, Weight::Bold);
@@ -2001,7 +2696,11 @@ impl FilesUi {
         let Some(dlg) = &self.dialog else { return };
         match dlg {
             Dialog::NewMenu => {
-                let items = ["NEW FOLDER", "ADD LAN SHARE (SMB / SFTP / DAV / FTP)", "CONNECT CLOUD DRIVE"];
+                let items: &[&str] = if matches!(self.browser.current, NavTarget::Vault { .. }) {
+                    &["NEW VAULT FOLDER", "CHANGE VAULT PASSWORD"]
+                } else {
+                    &["NEW FOLDER", "ADD LAN SHARE (SMB / SFTP / DAV / FTP)", "CONNECT CLOUD DRIVE"]
+                };
                 for (i, lbl) in items.iter().enumerate() {
                     let ry = dr.1 + i as f32 * 52.0 * d;
                     if i + 1 < items.len() {
@@ -2040,13 +2739,30 @@ impl FilesUi {
                 r.text(gl, batch, &sub, dr.0 + 16.0 * d, dr.1 + 45.0 * d, 11.5 * d, dr.2 - 32.0 * d, quiet, Weight::Regular);
                 batch.rect(Rect::new(dr.0 + 1.0 * d, dr.1 + 55.0 * d, dr.2 - 2.0 * d, 1.0 * d), Rgba::hex(POPUP_LINE), 0.0);
                 let fav_lbl = if self.browser.favorites.contains(&entry.path) { "Remove from Favorites" } else { "Add to Favorites" };
-                let is_zip = entry.name.to_ascii_lowercase().ends_with(".zip");
-                let mut rows: Vec<(&str, Rgba)> = if self.browser.current == NavTarget::Trash {
+                let is_local = matches!(self.active_backend(), BackendId::Local(_));
+                let is_arc = is_local && files_vfs::local::is_supported_archive(&entry.name);
+                let mut rows: Vec<(&str, Rgba)> = if matches!(self.browser.current, NavTarget::Vault { .. }) {
+                    vec![
+                        ("Open", white),
+                        ("Restore out of Vault", accent),
+                        ("Rename", white),
+                        ("Delete permanently", Rgba::hex(0xFF6B6B)),
+                    ]
+                } else if self.browser.current == NavTarget::Trash {
                     vec![("Restore", accent), ("Delete permanently", Rgba::hex(0xFF6B6B)), ("Cancel", quiet)]
                 } else {
                     let mut v = vec![("Open", white), ("Copy", white), ("Move", white), ("Rename", white), (fav_lbl, white)];
-                    if is_zip {
-                        v.push(("Extract ZIP here", accent));
+                    if is_local {
+                        v.push(("Move to Private Vault", accent));
+                        v.push(("Compress to ZIP", white));
+                    }
+                    if is_arc {
+                        let lbl = if entry.name.to_ascii_lowercase().ends_with(".rar") {
+                            "Extract RAR here"
+                        } else {
+                            "Extract ZIP here"
+                        };
+                        v.push((lbl, accent));
                     }
                     v.push(("Delete", Rgba::hex(0xFF6B6B)));
                     v
@@ -2114,7 +2830,76 @@ impl FilesUi {
                 r.text_spaced(gl, batch, "CANCEL", dr.0 + 42.0 * d, dr.1 + dr.3 - 20.0 * d, 13.0 * d, 0.5 * d, 100.0 * d, quiet, Weight::Medium);
                 r.text_spaced(gl, batch, "REMOVE", dr.0 + dr.2 * 0.64, dr.1 + dr.3 - 20.0 * d, 13.0 * d, 0.5 * d, 100.0 * d, Rgba::hex(0xFF6B6B), Weight::Bold);
             }
+            Dialog::VaultSetup { active_field, pwd, confirm } => {
+                r.text_spaced(gl, batch, "CREATE PRIVATE VAULT", dr.0 + 16.0 * d, dr.1 + 30.0 * d, 13.0 * d, 0.6 * d, dr.2 - 32.0 * d, accent, Weight::Bold);
+                let fields = [("Vault password (min 4 chars)", pwd.as_str()), ("Confirm password", confirm.as_str())];
+                for (i, (lbl, raw)) in fields.iter().enumerate() {
+                    let fy = dr.1 + 48.0 * d + i as f32 * 62.0 * d;
+                    let active = i == *active_field;
+                    r.text(gl, batch, lbl, dr.0 + 16.0 * d, fy + 16.0 * d, 11.5 * d, dr.2 - 32.0 * d, if active { accent } else { quiet }, Weight::Regular);
+                    let shown = if raw.is_empty() { "Tap to type…".into() } else { "•".repeat(raw.chars().count().min(24)) };
+                    let col = if raw.is_empty() { Rgba::hex(PLACEHOLDER) } else { white };
+                    r.text(gl, batch, &shown, dr.0 + 16.0 * d, fy + 40.0 * d, 16.0 * d, dr.2 - 32.0 * d, col, Weight::Light);
+                    batch.rect(Rect::new(dr.0 + 16.0 * d, fy + 48.0 * d, dr.2 - 32.0 * d, if active { 2.0 * d } else { 1.0 * d }), if active { accent } else { Rgba::hex(POPUP_LINE) }, 0.0);
+                }
+                if let Some(err) = &self.dialog_error {
+                    r.text(gl, batch, err, dr.0 + 16.0 * d, dr.1 + dr.3 - 58.0 * d, 12.0 * d, dr.2 - 32.0 * d, Rgba::hex(0xFF6B6B), Weight::Medium);
+                }
+                batch.rect(Rect::new(dr.0, dr.1 + dr.3 - 50.0 * d, dr.2, 1.0 * d), Rgba::hex(POPUP_LINE), 0.0);
+                r.text_spaced(gl, batch, "CANCEL", dr.0 + 42.0 * d, dr.1 + dr.3 - 20.0 * d, 13.0 * d, 0.5 * d, 100.0 * d, quiet, Weight::Medium);
+                r.text_spaced(gl, batch, "CREATE", dr.0 + dr.2 * 0.65, dr.1 + dr.3 - 20.0 * d, 13.0 * d, 0.5 * d, 100.0 * d, accent, Weight::Bold);
+            }
+            Dialog::VaultUnlock { pwd, has_bio } => {
+                r.text_spaced(gl, batch, "UNLOCK PRIVATE VAULT", dr.0 + 16.0 * d, dr.1 + 30.0 * d, 13.0 * d, 0.6 * d, dr.2 - 32.0 * d, accent, Weight::Bold);
+                let shown = if pwd.is_empty() { "Enter vault password…".into() } else { "•".repeat(pwd.chars().count().min(24)) };
+                let col = if pwd.is_empty() { Rgba::hex(PLACEHOLDER) } else { white };
+                r.text(gl, batch, &shown, dr.0 + 16.0 * d, dr.1 + 82.0 * d, 16.0 * d, dr.2 - 32.0 * d, col, Weight::Light);
+                batch.rect(Rect::new(dr.0 + 16.0 * d, dr.1 + 92.0 * d, dr.2 - 32.0 * d, 2.0 * d), accent, 0.0);
+                if *has_bio {
+                    let by = dr.1 + 116.0 * d;
+                    let bh = 38.0 * d;
+                    batch.rect(Rect::new(dr.0 + 16.0 * d, by, dr.2 - 32.0 * d, bh), accent.with_alpha(0.16), 2.0 * d);
+                    batch.outline(Rect::new(dr.0 + 16.0 * d, by, dr.2 - 32.0 * d, bh), accent, 2.0 * d, 1.0 * d);
+                    let lbl = "UNLOCK WITH FINGERPRINT";
+                    let tw = r.measure_spaced(lbl, 12.0 * d, 0.5 * d, Weight::Bold);
+                    r.text_spaced(gl, batch, lbl, dr.0 + (dr.2 - tw) / 2.0, by + bh / 2.0 + r.ascent(12.0 * d) / 2.0 - 0.5 * d, 12.0 * d, 0.5 * d, dr.2 - 40.0 * d, accent, Weight::Bold);
+                }
+                if let Some(err) = &self.dialog_error {
+                    r.text(gl, batch, err, dr.0 + 16.0 * d, dr.1 + dr.3 - 58.0 * d, 12.0 * d, dr.2 - 32.0 * d, Rgba::hex(0xFF6B6B), Weight::Medium);
+                }
+                batch.rect(Rect::new(dr.0, dr.1 + dr.3 - 50.0 * d, dr.2, 1.0 * d), Rgba::hex(POPUP_LINE), 0.0);
+                r.text_spaced(gl, batch, "CANCEL", dr.0 + 42.0 * d, dr.1 + dr.3 - 20.0 * d, 13.0 * d, 0.5 * d, 100.0 * d, quiet, Weight::Medium);
+                r.text_spaced(gl, batch, "UNLOCK", dr.0 + dr.2 * 0.65, dr.1 + dr.3 - 20.0 * d, 13.0 * d, 0.5 * d, 100.0 * d, accent, Weight::Bold);
+            }
+            Dialog::VaultChangePwd { active_field, old_pwd, new_pwd } => {
+                r.text_spaced(gl, batch, "CHANGE VAULT PASSWORD", dr.0 + 16.0 * d, dr.1 + 30.0 * d, 13.0 * d, 0.6 * d, dr.2 - 32.0 * d, accent, Weight::Bold);
+                let fields = [("Current password", old_pwd.as_str()), ("New password (min 4 chars)", new_pwd.as_str())];
+                for (i, (lbl, raw)) in fields.iter().enumerate() {
+                    let fy = dr.1 + 48.0 * d + i as f32 * 62.0 * d;
+                    let active = i == *active_field;
+                    r.text(gl, batch, lbl, dr.0 + 16.0 * d, fy + 16.0 * d, 11.5 * d, dr.2 - 32.0 * d, if active { accent } else { quiet }, Weight::Regular);
+                    let shown = if raw.is_empty() { "Tap to type…".into() } else { "•".repeat(raw.chars().count().min(24)) };
+                    let col = if raw.is_empty() { Rgba::hex(PLACEHOLDER) } else { white };
+                    r.text(gl, batch, &shown, dr.0 + 16.0 * d, fy + 40.0 * d, 16.0 * d, dr.2 - 32.0 * d, col, Weight::Light);
+                    batch.rect(Rect::new(dr.0 + 16.0 * d, fy + 48.0 * d, dr.2 - 32.0 * d, if active { 2.0 * d } else { 1.0 * d }), if active { accent } else { Rgba::hex(POPUP_LINE) }, 0.0);
+                }
+                if let Some(err) = &self.dialog_error {
+                    r.text(gl, batch, err, dr.0 + 16.0 * d, dr.1 + dr.3 - 58.0 * d, 12.0 * d, dr.2 - 32.0 * d, Rgba::hex(0xFF6B6B), Weight::Medium);
+                }
+                batch.rect(Rect::new(dr.0, dr.1 + dr.3 - 50.0 * d, dr.2, 1.0 * d), Rgba::hex(POPUP_LINE), 0.0);
+                r.text_spaced(gl, batch, "CANCEL", dr.0 + 42.0 * d, dr.1 + dr.3 - 20.0 * d, 13.0 * d, 0.5 * d, 100.0 * d, quiet, Weight::Medium);
+                r.text_spaced(gl, batch, "SAVE", dr.0 + dr.2 * 0.69, dr.1 + dr.3 - 20.0 * d, 13.0 * d, 0.5 * d, 100.0 * d, accent, Weight::Bold);
+            }
         }
+    }
+}
+
+fn archive_extract_dir(archive_path: &str) -> String {
+    let low = archive_path.to_ascii_lowercase();
+    if low.ends_with(".zip") || low.ends_with(".rar") {
+        archive_path[..archive_path.len() - 4].to_string()
+    } else {
+        format!("{archive_path}_extracted")
     }
 }
 
@@ -2154,7 +2939,7 @@ fn draw_entry_icon(
     }
     if use_thumbs
         && matches!(entry.kind, EntryKind::Image | EntryKind::Video)
-        && entry.path.starts_with('/')
+        && (entry.path.starts_with('/') || entry.path.starts_with(vault_mgr::VAULT_URI_PREFIX))
         && let Some(uv) = thumbs.uv(r, &entry.path, entry.kind == EntryKind::Video)
     {
         batch.image(Rect::new(x, y, s, s), uv, 3.0 * d, 1.0);

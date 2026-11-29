@@ -397,6 +397,224 @@ pub fn extract_zip(zip_path: &str, dest_dir: &str) -> VfsResult<usize> {
     Ok(count)
 }
 
+fn is_already_compressed(name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some(
+            "mp4" | "mkv" | "webm" | "mov" | "m4v" | "jpg" | "jpeg" | "png" | "webp" | "gif"
+                | "heic" | "avif" | "mp3" | "aac" | "m4a" | "ogg" | "opus" | "flac" | "zip"
+                | "rar" | "7z" | "gz" | "tgz" | "xz" | "zst" | "bz2" | "apk"
+        )
+    )
+}
+
+/// Pure-Rust streaming ZIP compression for one or more local files/folders.
+pub fn compress_zip(
+    items: &[Entry],
+    dest_zip: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_progress: impl FnMut(crate::TransferProgress),
+) -> VfsResult<usize> {
+    use std::sync::atomic::Ordering;
+    use zip::write::SimpleFileOptions;
+
+    let mut work: Vec<(PathBuf, String, u64, bool)> = Vec::new();
+    for it in items {
+        let root = PathBuf::from(&it.path);
+        if it.is_dir {
+            collect_zip_tree(&root, &it.name, &mut work)?;
+        } else if root.is_file() {
+            work.push((root, it.name.clone(), it.size, false));
+        }
+    }
+    if work.is_empty() {
+        return Err(VfsError::Protocol("No files to compress".into()));
+    }
+
+    let total_bytes: u64 = work.iter().map(|w| w.2).sum();
+    let total_items = work.len();
+    let dst = PathBuf::from(dest_zip);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dst.with_extension("zip.tmp");
+
+    let res = (|| -> VfsResult<usize> {
+        let file = File::create(&tmp)?;
+        let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(STREAM_BUF, file));
+        let mut done_bytes = 0u64;
+        let mut file_count = 0usize;
+        let mut buf = vec![0u8; STREAM_BUF];
+
+        for (idx, (src_path, rel_name, _sz, is_dir)) in work.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(VfsError::Cancelled);
+            }
+            if *is_dir {
+                let dir_name = if rel_name.ends_with('/') { rel_name.clone() } else { format!("{rel_name}/") };
+                zw.add_directory(&dir_name, SimpleFileOptions::default())
+                    .map_err(|e| VfsError::Protocol(format!("ZIP dir: {e}")))?;
+                continue;
+            }
+            let method = if is_already_compressed(rel_name) {
+                zip::CompressionMethod::Stored
+            } else {
+                zip::CompressionMethod::Deflated
+            };
+            let opts = SimpleFileOptions::default().compression_method(method);
+            zw.start_file(rel_name, opts)
+                .map_err(|e| VfsError::Protocol(format!("ZIP file: {e}")))?;
+            let mut src = File::open(src_path)?;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(VfsError::Cancelled);
+                }
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                zw.write_all(&buf[..n])?;
+                done_bytes += n as u64;
+                on_progress(crate::TransferProgress {
+                    label: format!("Zipping {rel_name}"),
+                    done_bytes,
+                    total_bytes,
+                    done_items: idx,
+                    total_items,
+                });
+            }
+            file_count += 1;
+        }
+        zw.finish().map_err(|e| VfsError::Protocol(format!("ZIP finish: {e}")))?;
+        Ok(file_count)
+    })();
+
+    match res {
+        Ok(n) => {
+            fs::rename(&tmp, &dst)?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+fn collect_zip_tree(dir: &Path, prefix: &str, out: &mut Vec<(PathBuf, String, u64, bool)>) -> io::Result<()> {
+    out.push((dir.to_path_buf(), prefix.to_string(), 0, true));
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let p = item.path();
+        let name = item.file_name().to_string_lossy().into_owned();
+        let rel = format!("{prefix}/{name}");
+        let ft = item.file_type()?;
+        if ft.is_dir() {
+            collect_zip_tree(&p, &rel, out)?;
+        } else if ft.is_file() {
+            let sz = item.metadata().map_or(0, |m| m.len());
+            out.push((p, rel, sz, false));
+        }
+    }
+    Ok(())
+}
+
+/// Sanitize an archive relative path to block Zip-Slip / RAR path traversal (`..`, absolute paths).
+fn safe_archive_rel(p: &Path) -> Option<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::Normal(seg) => clean.push(seg),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() { None } else { Some(clean) }
+}
+
+/// RAR4 / RAR5 archive inspection (browse inside `.rar` without extracting).
+pub fn list_rar(rar_path: &str) -> VfsResult<Vec<Entry>> {
+    let archive = unrar::Archive::new(rar_path)
+        .open_for_listing()
+        .map_err(|e| VfsError::Protocol(format!("RAR open: {e}")))?;
+    let mut out = Vec::new();
+    for item in archive {
+        let header = item.map_err(|e| VfsError::Protocol(format!("RAR entry: {e}")))?;
+        let name = header.filename.to_string_lossy().replace('\\', "/");
+        let name = name.trim_matches('/').to_string();
+        if name.is_empty() {
+            continue;
+        }
+        out.push(Entry::new(
+            name.clone(),
+            format!("{rar_path}!/{name}"),
+            header.is_directory(),
+            header.unpacked_size,
+            0,
+        ));
+    }
+    Ok(out)
+}
+
+/// RAR4 / RAR5 extraction to `<dest_dir>` with path-traversal protection.
+pub fn extract_rar(rar_path: &str, dest_dir: &str) -> VfsResult<usize> {
+    let base = Path::new(dest_dir);
+    fs::create_dir_all(base)?;
+    let mut archive = unrar::Archive::new(rar_path)
+        .open_for_processing()
+        .map_err(|e| VfsError::Protocol(format!("RAR open: {e}")))?;
+    let mut count = 0usize;
+    while let Some(header) = archive
+        .read_header()
+        .map_err(|e| VfsError::Protocol(format!("RAR header: {e}")))?
+    {
+        let entry = header.entry();
+        let norm_str = entry.filename.to_string_lossy().replace('\\', "/");
+        let rel_opt = safe_archive_rel(Path::new(&norm_str));
+        let is_dir = entry.is_directory();
+        archive = if let Some(rel) = rel_opt {
+            let out_path = base.join(rel);
+            if is_dir {
+                fs::create_dir_all(&out_path)?;
+                header.skip().map_err(|e| VfsError::Protocol(format!("RAR skip: {e}")))?
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                count += 1;
+                header
+                    .extract_to(&out_path)
+                    .map_err(|e| VfsError::Protocol(format!("RAR extract: {e}")))?
+            }
+        } else {
+            header.skip().map_err(|e| VfsError::Protocol(format!("RAR skip: {e}")))?
+        };
+    }
+    Ok(count)
+}
+
+pub fn is_supported_archive(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.ends_with(".zip") || low.ends_with(".rar")
+}
+
+pub fn list_archive(path: &str) -> VfsResult<Vec<Entry>> {
+    if path.to_ascii_lowercase().ends_with(".rar") {
+        list_rar(path)
+    } else {
+        list_zip(path)
+    }
+}
+
+pub fn extract_archive(path: &str, dest_dir: &str) -> VfsResult<usize> {
+    if path.to_ascii_lowercase().ends_with(".rar") {
+        extract_rar(path, dest_dir)
+    } else {
+        extract_zip(path, dest_dir)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +643,33 @@ mod tests {
         assert_eq!(trashed.len(), 1);
         restore_from_trash(&root, &trashed[0].path).unwrap();
         assert_eq!(b.list(&dir_path).unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compress_and_extract_zip_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("files_rs_zip_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("album/sub")).unwrap();
+        fs::write(tmp.join("album/hello.txt"), b"hello zip world").unwrap();
+        fs::write(tmp.join("album/sub/data.bin"), vec![0x42u8; 4096]).unwrap();
+
+        let dir_entry = entry_from_path(&tmp.join("album")).unwrap();
+        let zip_path = tmp.join("album.zip").to_string_lossy().into_owned();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let n = compress_zip(&[dir_entry], &zip_path, &cancel, |_| {}).unwrap();
+        assert_eq!(n, 2);
+
+        let listed = list_archive(&zip_path).unwrap();
+        assert!(listed.iter().any(|e| e.name.ends_with("hello.txt")));
+        assert!(listed.iter().any(|e| e.name.ends_with("data.bin")));
+
+        let out_dir = tmp.join("extracted").to_string_lossy().into_owned();
+        let extracted = extract_archive(&zip_path, &out_dir).unwrap();
+        assert_eq!(extracted, 2);
+        assert_eq!(fs::read(tmp.join("extracted/album/hello.txt")).unwrap(), b"hello zip world");
+        assert_eq!(fs::read(tmp.join("extracted/album/sub/data.bin")).unwrap(), vec![0x42u8; 4096]);
 
         let _ = fs::remove_dir_all(&tmp);
     }

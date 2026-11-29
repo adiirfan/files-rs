@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/draw", "crates/platform", "crates/vfs", "crates/app"]
+members = ["crates/core", "crates/draw", "crates/platform", "crates/vfs", "crates/vault", "crates/app"]
 resolver = "3"
 
 [workspace.package]
@@ -12,3 +12,6 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[patch.crates-io]
+unrar_sys = { path = "third_party/unrar_sys" }

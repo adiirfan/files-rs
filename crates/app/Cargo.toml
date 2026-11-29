@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 files-core = { path = "../core" }
 files-draw = { path = "../draw" }
 files-vfs = { path = "../vfs" }
+holo-vault = { path = "../vault" }
 holo-platform = { path = "../platform" }
 
 [target.'cfg(target_os = "android")'.dependencies]

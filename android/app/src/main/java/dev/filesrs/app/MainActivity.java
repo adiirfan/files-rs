@@ -10,16 +10,22 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
 import android.media.ThumbnailUtils;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Environment;
 import android.os.StatFs;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
+import android.security.keystore.KeyProperties;
 import android.util.Size;
 import android.text.Editable;
 import android.text.InputType;
@@ -28,6 +34,7 @@ import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -36,15 +43,28 @@ import android.view.inputmethod.TextAttribute;
 import android.webkit.MimeTypeMap;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.security.KeyStore;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 /** Thin Android NativeActivity bridge; all UI rendering and file/network/cloud logic lives in Rust (libfiles). */
 public class MainActivity extends NativeActivity {
     static { System.loadLibrary("files"); }
 
+    private static final String VAULT_BIO_ALIAS = "holo_vault_bio_key_v1";
+    private static final String VAULT_BIO_FILE = "vault_bio.bin";
+
     private View input;
     private final Editable text = Editable.Factory.getInstance().newEditable("");
+    private volatile boolean biometricPromptActive = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -313,6 +333,245 @@ public class MainActivity extends NativeActivity {
     public void checkForUpdate() { runOnUiThread(() -> Updater.check(this)); }
     public void installUpdate() { runOnUiThread(() -> Updater.install(this)); }
 
+    // --- Private Vault: FLAG_SECURE, Zero-Temp-File Open, & Hardware TEE BiometricPrompt ---
+
+    public void setSecureScreen(boolean secure) {
+        runOnUiThread(() -> {
+            if (secure) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            } else {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            }
+        });
+    }
+
+    public boolean isBiometricPromptActive() {
+        return biometricPromptActive;
+    }
+
+    public boolean openVaultUrl(String url, String mime) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(Uri.parse(url), mime == null || mime.isEmpty() ? "*/*" : mime);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            Intent chooser = Intent.createChooser(i, null);
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            runOnUiThread(() -> {
+                try { startActivity(chooser); }
+                catch (RuntimeException ignored) {}
+            });
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    public boolean openVaultPipe(String vaultId, String fileName, String mime) {
+        try {
+            Uri uri = LocalFileProvider.uriForVault(vaultId, fileName);
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, mime == null || mime.isEmpty() ? mimeFor(fileName) : mime);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            Intent chooser = Intent.createChooser(i, null);
+            chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            runOnUiThread(() -> {
+                try { startActivity(chooser); }
+                catch (RuntimeException ignored) {}
+            });
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    public boolean canUseBiometrics() {
+        if (Build.VERSION.SDK_INT < 28) return false;
+        if (Build.VERSION.SDK_INT >= 30) {
+            BiometricManager bm = getSystemService(BiometricManager.class);
+            return bm != null && bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                    == BiometricManager.BIOMETRIC_SUCCESS;
+        }
+        return getPackageManager().hasSystemFeature(PackageManager.FEATURE_FINGERPRINT);
+    }
+
+    public boolean hasVaultBiometric() {
+        return canUseBiometrics() && new File(getFilesDir(), VAULT_BIO_FILE).isFile();
+    }
+
+    public void clearVaultBiometric() {
+        File f = new File(getFilesDir(), VAULT_BIO_FILE);
+        if (f.exists()) f.delete();
+        try {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(VAULT_BIO_ALIAS)) ks.deleteEntry(VAULT_BIO_ALIAS);
+        } catch (Exception ignored) {}
+    }
+
+    private SecretKey getOrCreateBioKey(boolean recreate) throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (recreate && ks.containsAlias(VAULT_BIO_ALIAS)) {
+            ks.deleteEntry(VAULT_BIO_ALIAS);
+        }
+        if (ks.containsAlias(VAULT_BIO_ALIAS)) {
+            return (SecretKey) ks.getKey(VAULT_BIO_ALIAS, null);
+        }
+        KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        KeyGenParameterSpec.Builder spec = new KeyGenParameterSpec.Builder(
+                VAULT_BIO_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setUserAuthenticationRequired(true)
+                .setInvalidatedByBiometricEnrollment(true);
+        if (Build.VERSION.SDK_INT >= 30) {
+            spec.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG);
+        }
+        kg.init(spec.build());
+        return kg.generateKey();
+    }
+
+    public void enrollVaultBiometric(byte[] masterKey32) {
+        if (Build.VERSION.SDK_INT < 28 || masterKey32 == null || masterKey32.length != 32 || !canUseBiometrics()) {
+            onVaultBioResult(0, null, "Biometrics unavailable");
+            return;
+        }
+        final byte[] keyCopy = Arrays.copyOf(masterKey32, 32);
+        runOnUiThread(() -> {
+            try {
+                SecretKey sk = getOrCreateBioKey(true);
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.ENCRYPT_MODE, sk);
+
+                BiometricPrompt prompt = new BiometricPrompt.Builder(this)
+                        .setTitle("Enable Fingerprint Unlock")
+                        .setSubtitle("Lock your Private Vault key in hardware TEE")
+                        .setNegativeButton("Skip", getMainExecutor(), (d, w) -> {
+                            Arrays.fill(keyCopy, (byte) 0);
+                            biometricPromptActive = false;
+                            onVaultBioResult(0, null, "");
+                        })
+                        .build();
+                biometricPromptActive = true;
+                prompt.authenticate(new BiometricPrompt.CryptoObject(cipher), new CancellationSignal(),
+                        getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                            @Override
+                            public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult res) {
+                                biometricPromptActive = false;
+                                try {
+                                    Cipher c = res.getCryptoObject().getCipher();
+                                    byte[] iv = c.getIV();
+                                    byte[] ct = c.doFinal(keyCopy);
+                                    File tmp = new File(getFilesDir(), VAULT_BIO_FILE + ".tmp");
+                                    File dst = new File(getFilesDir(), VAULT_BIO_FILE);
+                                    try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                                        fos.write(iv.length);
+                                        fos.write(iv);
+                                        fos.write(ct);
+                                    }
+                                    tmp.renameTo(dst);
+                                    onVaultBioResult(1, null, "");
+                                } catch (Exception e) {
+                                    onVaultBioResult(0, null, "Fingerprint setup failed");
+                                } finally {
+                                    Arrays.fill(keyCopy, (byte) 0);
+                                }
+                            }
+                            @Override
+                            public void onAuthenticationError(int code, CharSequence err) {
+                                biometricPromptActive = false;
+                                Arrays.fill(keyCopy, (byte) 0);
+                                onVaultBioResult(0, null, err != null ? err.toString() : "");
+                            }
+                        });
+            } catch (Exception e) {
+                biometricPromptActive = false;
+                Arrays.fill(keyCopy, (byte) 0);
+                onVaultBioResult(0, null, "Fingerprint setup unavailable");
+            }
+        });
+    }
+
+    public void unlockVaultBiometric() {
+        if (Build.VERSION.SDK_INT < 28 || !hasVaultBiometric()) {
+            onVaultBioResult(3, null, "");
+            return;
+        }
+        runOnUiThread(() -> {
+            try {
+                File f = new File(getFilesDir(), VAULT_BIO_FILE);
+                byte[] all;
+                try (FileInputStream fis = new FileInputStream(f)) {
+                    all = fis.readAllBytes();
+                }
+                if (all.length < 1 + 12 + 32 + 16) {
+                    clearVaultBiometric();
+                    onVaultBioResult(3, null, "");
+                    return;
+                }
+                int ivLen = all[0] & 0xFF;
+                byte[] iv = Arrays.copyOfRange(all, 1, 1 + ivLen);
+                byte[] ct = Arrays.copyOfRange(all, 1 + ivLen, all.length);
+
+                KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+                ks.load(null);
+                SecretKey sk = (SecretKey) ks.getKey(VAULT_BIO_ALIAS, null);
+                if (sk == null) {
+                    clearVaultBiometric();
+                    onVaultBioResult(3, null, "");
+                    return;
+                }
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, sk, new GCMParameterSpec(128, iv));
+
+                BiometricPrompt prompt = new BiometricPrompt.Builder(this)
+                        .setTitle("Unlock Private Vault")
+                        .setSubtitle("Scan your fingerprint to decrypt files")
+                        .setNegativeButton("Use Password", getMainExecutor(), (d, w) -> {
+                            biometricPromptActive = false;
+                            onVaultBioResult(3, null, "");
+                        })
+                        .build();
+                biometricPromptActive = true;
+                prompt.authenticate(new BiometricPrompt.CryptoObject(cipher), new CancellationSignal(),
+                        getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                            @Override
+                            public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult res) {
+                                biometricPromptActive = false;
+                                byte[] raw = null;
+                                try {
+                                    raw = res.getCryptoObject().getCipher().doFinal(ct);
+                                    onVaultBioResult(2, raw, "");
+                                } catch (Exception e) {
+                                    onVaultBioResult(3, null, "Unlock with vault password");
+                                } finally {
+                                    if (raw != null) Arrays.fill(raw, (byte) 0);
+                                }
+                            }
+                            @Override
+                            public void onAuthenticationError(int code, CharSequence err) {
+                                biometricPromptActive = false;
+                                if (code == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED
+                                        || code == BiometricPrompt.BIOMETRIC_ERROR_CANCELED) {
+                                    onVaultBioResult(0, null, "");
+                                } else {
+                                    onVaultBioResult(3, null, err != null ? err.toString() : "");
+                                }
+                            }
+                        });
+            } catch (KeyPermanentlyInvalidatedException e) {
+                biometricPromptActive = false;
+                clearVaultBiometric();
+                onVaultBioResult(3, null, "Biometrics changed — enter vault password");
+            } catch (Exception e) {
+                biometricPromptActive = false;
+                onVaultBioResult(3, null, "");
+            }
+        });
+    }
+
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
@@ -326,6 +585,7 @@ public class MainActivity extends NativeActivity {
     private static native void onInsets(int top, int bottom, int left, int right);
     private static native void onOAuthCallback(String uri);
     private static native void onBack();
+    private static native void onVaultBioResult(int kind, byte[] key32, String msg);
 
     private static final class Bridge extends BaseInputConnection {
         private final Editable text;

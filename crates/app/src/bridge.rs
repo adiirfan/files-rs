@@ -8,8 +8,18 @@ use files_core::model::VolumeInfo;
 use holo_platform::jni_util::with_activity;
 use holo_platform::waker;
 use jni::objects::{JByteArray, JClass, JString, JValue};
-use jni::sys::jint;
+use jni::sys::{jint, jlong};
 use jni::{EnvUnowned, jni_sig, jni_str};
+
+use crate::vault_mgr;
+
+#[derive(Debug)]
+pub enum VaultBioResult {
+    Cancelled(String),
+    Enrolled,
+    Unlocked([u8; 32]),
+    UsePassword(String),
+}
 
 static LATEST_TEXT: Mutex<Option<ImeState>> = Mutex::new(None);
 static IME_ACTION: Mutex<bool> = Mutex::new(false);
@@ -17,6 +27,7 @@ static TRIM_LEVEL: Mutex<Option<i32>> = Mutex::new(None);
 static INSETS: Mutex<Option<[i32; 4]>> = Mutex::new(None);
 static OAUTH_URI: Mutex<Option<String>> = Mutex::new(None);
 static BACK_PRESSED: Mutex<bool> = Mutex::new(false);
+static VAULT_BIO: Mutex<Option<VaultBioResult>> = Mutex::new(None);
 
 pub fn init(app: &AndroidApp) {
     waker::init(app);
@@ -48,6 +59,84 @@ pub fn take_oauth_callback() -> Option<String> {
 
 pub fn take_back() -> bool {
     std::mem::take(&mut *BACK_PRESSED.lock().unwrap())
+}
+
+pub fn take_vault_bio() -> Option<VaultBioResult> {
+    VAULT_BIO.lock().unwrap().take()
+}
+
+pub fn set_secure_screen(app: &AndroidApp, secure: bool) {
+    let _ = with_activity(app, |env, act| {
+        env.call_method(act, jni_str!("setSecureScreen"), jni_sig!("(Z)V"), &[JValue::Bool(secure)])?;
+        Ok(())
+    });
+}
+
+pub fn is_biometric_prompt_active(app: &AndroidApp) -> bool {
+    with_activity(app, |env, act| {
+        env.call_method(act, jni_str!("isBiometricPromptActive"), jni_sig!("()Z"), &[])?.z()
+    })
+    .unwrap_or(false)
+}
+
+pub fn can_use_biometrics(app: &AndroidApp) -> bool {
+    with_activity(app, |env, act| {
+        env.call_method(act, jni_str!("canUseBiometrics"), jni_sig!("()Z"), &[])?.z()
+    })
+    .unwrap_or(false)
+}
+
+pub fn has_vault_biometric(app: &AndroidApp) -> bool {
+    with_activity(app, |env, act| {
+        env.call_method(act, jni_str!("hasVaultBiometric"), jni_sig!("()Z"), &[])?.z()
+    })
+    .unwrap_or(false)
+}
+
+pub fn enroll_vault_biometric(app: &AndroidApp, key32: &[u8; 32]) {
+    let _ = with_activity(app, |env, act| {
+        let arr = env.byte_array_from_slice(key32)?;
+        env.call_method(act, jni_str!("enrollVaultBiometric"), jni_sig!("([B)V"), &[JValue::Object(&arr)])?;
+        Ok(())
+    });
+}
+
+pub fn unlock_vault_biometric(app: &AndroidApp) {
+    let _ = with_activity(app, |env, act| {
+        env.call_method(act, jni_str!("unlockVaultBiometric"), jni_sig!("()V"), &[])?;
+        Ok(())
+    });
+}
+
+pub fn open_vault_url(app: &AndroidApp, url: &str, mime: &str) -> bool {
+    with_activity(app, |env, act| {
+        let u = env.new_string(url)?;
+        let m = env.new_string(mime)?;
+        env.call_method(
+            act,
+            jni_str!("openVaultUrl"),
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Z"),
+            &[JValue::Object(&u), JValue::Object(&m)],
+        )?
+        .z()
+    })
+    .unwrap_or(false)
+}
+
+pub fn open_vault_pipe(app: &AndroidApp, vault_id: &str, name: &str, mime: &str) -> bool {
+    with_activity(app, |env, act| {
+        let id = env.new_string(vault_id)?;
+        let n = env.new_string(name)?;
+        let m = env.new_string(mime)?;
+        env.call_method(
+            act,
+            jni_str!("openVaultPipe"),
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z"),
+            &[JValue::Object(&id), JValue::Object(&n), JValue::Object(&m)],
+        )?
+        .z()
+    })
+    .unwrap_or(false)
 }
 
 pub fn show_keyboard(app: &AndroidApp, show: bool) {
@@ -241,4 +330,68 @@ pub extern "system" fn Java_dev_filesrs_app_MainActivity_onOAuthCallback<'l>(
 pub extern "system" fn Java_dev_filesrs_app_MainActivity_onBack<'l>(_env: EnvUnowned<'l>, _class: JClass<'l>) {
     *BACK_PRESSED.lock().unwrap() = true;
     wake();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filesrs_app_MainActivity_onVaultBioResult<'l>(
+    mut unowned_env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    kind: jint,
+    key_arr: JByteArray<'l>,
+    msg: JString<'l>,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let text: String = if msg.is_null() {
+            String::new()
+        } else {
+            msg.mutf8_chars(env)?.into()
+        };
+        let res = match kind {
+            1 => VaultBioResult::Enrolled,
+            2 if !key_arr.is_null() => {
+                let bytes = env.convert_byte_array(&key_arr)?;
+                if bytes.len() == 32 {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&bytes);
+                    VaultBioResult::Unlocked(arr)
+                } else {
+                    VaultBioResult::UsePassword("Invalid biometric key".into())
+                }
+            }
+            3 => VaultBioResult::UsePassword(text),
+            _ => VaultBioResult::Cancelled(text),
+        };
+        *VAULT_BIO.lock().unwrap() = Some(res);
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::LogErrorAndDefault>();
+    wake();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filesrs_app_LocalFileProvider_nativeVaultEntrySize<'l>(
+    mut unowned_env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    id: JString<'l>,
+) -> jlong {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<jlong> {
+        let s: String = id.mutf8_chars(env)?.into();
+        Ok(vault_mgr::entry_size(&s))
+    });
+    outcome.resolve::<jni::errors::LogErrorAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_filesrs_app_LocalFileProvider_nativeStreamVaultToFd<'l>(
+    mut unowned_env: EnvUnowned<'l>,
+    _class: JClass<'l>,
+    id: JString<'l>,
+    write_fd: jint,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let s: String = id.mutf8_chars(env)?.into();
+        vault_mgr::stream_to_pipe_fd(&s, write_fd);
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::LogErrorAndDefault>();
 }

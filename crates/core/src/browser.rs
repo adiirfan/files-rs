@@ -59,6 +59,24 @@ impl BrowserState {
             self.selected.clear();
             return None;
         }
+        // If inside a nested vault virtual folder, step up to parent folder first.
+        if let NavTarget::Vault { path } = &self.current {
+            let trimmed = path.trim_matches('/');
+            if !trimmed.is_empty() {
+                let parent = match trimmed.rsplit_once('/') {
+                    Some((p, _)) => format!("/{p}"),
+                    None => "/".to_string(),
+                };
+                let next = NavTarget::Vault { path: parent };
+                if self.history.last() == Some(&next) {
+                    self.history.pop();
+                }
+                self.current = next.clone();
+                self.query.clear();
+                self.error = None;
+                return Some(next);
+            }
+        }
         // If inside a nested directory (below its backend root), step up to parent first.
         if let NavTarget::Directory { backend, path } = &self.current {
             let at_root = match backend {

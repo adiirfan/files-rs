@@ -3,14 +3,17 @@
 //! Keeps the OpenGL ES 3.0 render thread 100% non-blocking.
 
 use std::collections::{HashSet, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use files_core::model::{BackendId, CategoryStats, ConnectionConfig, Entry, NavTarget, TransferProgress};
+use android_activity::AndroidApp;
+use files_core::model::{BackendId, CategoryStats, ConnectionConfig, Entry, EntryKind, NavTarget, TransferProgress};
 use files_vfs::{local, open_backend, transfer_items};
+use holo_vault::Vault;
 
-use crate::bridge;
+use crate::{bridge, thumbs, vault_mgr};
 
 pub enum Job {
     List {
@@ -49,9 +52,13 @@ pub enum Job {
     EmptyTrash {
         local_root: String,
     },
-    ExtractZip {
-        zip_path: String,
+    ExtractArchive {
+        archive_path: String,
         dest_dir: String,
+    },
+    CompressZip {
+        items: Vec<Entry>,
+        dest_zip: String,
     },
     Transfer {
         src: BackendId,
@@ -60,6 +67,43 @@ pub enum Job {
         items: Vec<Entry>,
         delete_source: bool,
         connections: Vec<ConnectionConfig>,
+    },
+    VaultCreate {
+        storage_root: String,
+        password: String,
+    },
+    VaultUnlockPassword {
+        storage_root: String,
+        password: String,
+    },
+    VaultUnlockRawKey {
+        storage_root: String,
+        raw_key: [u8; 32],
+    },
+    VaultMkdir {
+        parent: String,
+        name: String,
+    },
+    VaultRename {
+        id: String,
+        new_name: String,
+    },
+    VaultDelete {
+        ids: Vec<String>,
+    },
+    VaultImport {
+        items: Vec<Entry>,
+        dest_vdir: String,
+        delete_source: bool,
+    },
+    VaultExport {
+        ids: Vec<String>,
+        fallback_dir: String,
+        remove_from_vault: bool,
+    },
+    VaultChangePassword {
+        old_password: String,
+        new_password: String,
     },
 }
 
@@ -73,6 +117,11 @@ pub enum JobEvent {
         stats: CategoryStats,
         recent: Vec<Entry>,
     },
+    VaultUnlocked {
+        created: bool,
+        used_password: bool,
+    },
+    VaultAuthFailed(String),
     OpDone {
         message: String,
         refresh: bool,
@@ -88,7 +137,7 @@ pub struct VfsWorker {
 }
 
 impl VfsWorker {
-    pub fn spawn() -> VfsWorker {
+    pub fn spawn(app: &AndroidApp) -> VfsWorker {
         let queue = Arc::new((Mutex::new(VecDeque::<Job>::new()), Condvar::new()));
         let events = Arc::new(Mutex::new(Vec::<JobEvent>::new()));
         let progress = Arc::new(Mutex::new(None::<TransferProgress>));
@@ -98,9 +147,10 @@ impl VfsWorker {
         let ev = events.clone();
         let pr = progress.clone();
         let cn = cancel.clone();
+        let app_bg = app.clone();
         thread::Builder::new()
             .name("vfs-worker".into())
-            .spawn(move || run(q, ev, pr, cn))
+            .spawn(move || run(app_bg, q, ev, pr, cn))
             .expect("vfs worker thread");
 
         VfsWorker { queue, events, progress, cancel }
@@ -141,6 +191,7 @@ fn push_event(events: &Mutex<Vec<JobEvent>>, ev: JobEvent) {
 }
 
 fn run(
+    app: AndroidApp,
     queue: Arc<(Mutex<VecDeque<Job>>, Condvar)>,
     events: Arc<Mutex<Vec<JobEvent>>>,
     progress: Arc<Mutex<Option<TransferProgress>>>,
@@ -169,7 +220,8 @@ fn run(
                         let root = roots.first().map(String::as_str).unwrap_or("/storage/emulated/0");
                         Ok(local::list_trash(root))
                     }
-                    NavTarget::Archive { zip_path } => local::list_zip(zip_path).map_err(|e| e.to_string()),
+                    NavTarget::Vault { path } => vault_mgr::list_dir_entries(path).map_err(|e| e.to_string()),
+                    NavTarget::Archive { zip_path } => local::list_archive(zip_path).map_err(|e| e.to_string()),
                     NavTarget::BrowseHome | NavTarget::Settings => Ok(Vec::new()),
                 };
                 push_event(&events, JobEvent::Listed { gen_id, target, result: res });
@@ -235,10 +287,23 @@ fn run(
                 Ok(()) => push_event(&events, JobEvent::OpDone { message: "Trash emptied".into(), refresh: true }),
                 Err(e) => push_event(&events, JobEvent::OpFailed(format!("Empty trash failed: {e}"))),
             },
-            Job::ExtractZip { zip_path, dest_dir } => match local::extract_zip(&zip_path, &dest_dir) {
+            Job::ExtractArchive { archive_path, dest_dir } => match local::extract_archive(&archive_path, &dest_dir) {
                 Ok(n) => push_event(&events, JobEvent::OpDone { message: format!("Extracted {n} file(s)"), refresh: true }),
                 Err(e) => push_event(&events, JobEvent::OpFailed(format!("Extract failed: {e}"))),
             },
+            Job::CompressZip { items, dest_zip } => {
+                cancel.store(false, Ordering::Relaxed);
+                let pr_clone = progress.clone();
+                let res = local::compress_zip(&items, &dest_zip, &cancel, |p| {
+                    *pr_clone.lock().unwrap() = Some(p);
+                    bridge::wake();
+                });
+                *progress.lock().unwrap() = None;
+                match res {
+                    Ok(n) => push_event(&events, JobEvent::OpDone { message: format!("Compressed {n} file(s) to ZIP"), refresh: true }),
+                    Err(e) => push_event(&events, JobEvent::OpFailed(format!("Compress failed: {e}"))),
+                }
+            }
             Job::Transfer { src, dst, dst_dir, items, delete_source, connections } => {
                 cancel.store(false, Ordering::Relaxed);
                 let pr_clone = progress.clone();
@@ -256,6 +321,204 @@ fn run(
                         },
                     ),
                     Err(e) => push_event(&events, JobEvent::OpFailed(format!("Transfer failed: {e}"))),
+                }
+            }
+            Job::VaultCreate { storage_root, password } => {
+                match Vault::create(Path::new(&storage_root), &password) {
+                    Ok(v) => {
+                        vault_mgr::set_unlocked(v);
+                        push_event(&events, JobEvent::VaultUnlocked { created: true, used_password: true });
+                    }
+                    Err(e) => push_event(&events, JobEvent::VaultAuthFailed(e.to_string())),
+                }
+            }
+            Job::VaultUnlockPassword { storage_root, password } => {
+                match Vault::unlock_with_password(Path::new(&storage_root), &password) {
+                    Ok(v) => {
+                        vault_mgr::set_unlocked(v);
+                        push_event(&events, JobEvent::VaultUnlocked { created: false, used_password: true });
+                    }
+                    Err(e) => push_event(&events, JobEvent::VaultAuthFailed(e.to_string())),
+                }
+            }
+            Job::VaultUnlockRawKey { storage_root, raw_key } => {
+                match Vault::unlock_with_raw_key(Path::new(&storage_root), raw_key) {
+                    Ok(v) => {
+                        vault_mgr::set_unlocked(v);
+                        push_event(&events, JobEvent::VaultUnlocked { created: false, used_password: false });
+                    }
+                    Err(e) => push_event(&events, JobEvent::VaultAuthFailed(e.to_string())),
+                }
+            }
+            Job::VaultMkdir { parent, name } => {
+                let res = vault_mgr::with_vault(|v| v.mkdir(&parent, &name).map(|_| ()));
+                match res {
+                    Some(Ok(())) => push_event(&events, JobEvent::OpDone { message: "Vault folder created".into(), refresh: true }),
+                    Some(Err(e)) => push_event(&events, JobEvent::OpFailed(format!("Create failed: {e}"))),
+                    None => push_event(&events, JobEvent::OpFailed("Vault is locked".into())),
+                }
+            }
+            Job::VaultRename { id, new_name } => {
+                let res = vault_mgr::with_vault(|v| v.rename(&id, &new_name));
+                match res {
+                    Some(Ok(())) => push_event(&events, JobEvent::OpDone { message: "Renamed".into(), refresh: true }),
+                    Some(Err(e)) => push_event(&events, JobEvent::OpFailed(format!("Rename failed: {e}"))),
+                    None => push_event(&events, JobEvent::OpFailed("Vault is locked".into())),
+                }
+            }
+            Job::VaultDelete { ids } => {
+                let count = ids.len();
+                let res = vault_mgr::with_vault(|v| {
+                    for id in &ids {
+                        v.delete(id)?;
+                    }
+                    Ok::<(), holo_vault::VaultError>(())
+                });
+                match res {
+                    Some(Ok(())) => push_event(&events, JobEvent::OpDone { message: format!("Deleted {count} vault item(s)"), refresh: true }),
+                    Some(Err(e)) => push_event(&events, JobEvent::OpFailed(format!("Delete failed: {e}"))),
+                    None => push_event(&events, JobEvent::OpFailed("Vault is locked".into())),
+                }
+            }
+            Job::VaultImport { items, dest_vdir, delete_source } => {
+                cancel.store(false, Ordering::Relaxed);
+                let total_bytes: u64 = items.iter().map(|i| i.size).sum();
+                let total_items = items.len();
+                let mut done_bytes = 0u64;
+                let mut err: Option<String> = None;
+
+                for (idx, it) in items.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        err = Some("Cancelled".into());
+                        break;
+                    }
+                    let src = Path::new(&it.path);
+                    let thumb = if !it.is_dir && matches!(it.kind, EntryKind::Image | EntryKind::Video) {
+                        thumbs::make_thumb_rgba(&app, &it.path, it.kind == EntryKind::Video)
+                    } else {
+                        None
+                    };
+                    let pr_clone = progress.clone();
+                    let label = format!("Encrypting {}", it.name);
+                    *pr_clone.lock().unwrap() = Some(TransferProgress {
+                        label: label.clone(),
+                        done_bytes,
+                        total_bytes,
+                        done_items: idx,
+                        total_items,
+                    });
+                    bridge::wake();
+
+                    let r = vault_mgr::with_vault(|v| {
+                        if it.is_dir {
+                            v.import_dir(src, &dest_vdir, delete_source, &cancel, &mut |n, sub| {
+                                done_bytes += n;
+                                *pr_clone.lock().unwrap() = Some(TransferProgress {
+                                    label: format!("Encrypting {sub}"),
+                                    done_bytes,
+                                    total_bytes,
+                                    done_items: idx,
+                                    total_items,
+                                });
+                                bridge::wake();
+                            })
+                            .map(|_| ())
+                        } else {
+                            v.import_file(src, &dest_vdir, delete_source, thumb.as_deref(), &cancel, |n| {
+                                done_bytes += n;
+                                *pr_clone.lock().unwrap() = Some(TransferProgress {
+                                    label: label.clone(),
+                                    done_bytes,
+                                    total_bytes,
+                                    done_items: idx,
+                                    total_items,
+                                });
+                                bridge::wake();
+                            })
+                            .map(|_| ())
+                        }
+                    });
+                    match r {
+                        Some(Ok(())) => {}
+                        Some(Err(e)) => {
+                            err = Some(e.to_string());
+                            break;
+                        }
+                        None => {
+                            err = Some("Vault is locked".into());
+                            break;
+                        }
+                    }
+                }
+                *progress.lock().unwrap() = None;
+                match err {
+                    None => push_event(
+                        &events,
+                        JobEvent::OpDone {
+                            message: format!("Locked {total_items} item(s) in Private Vault"),
+                            refresh: true,
+                        },
+                    ),
+                    Some(e) => push_event(&events, JobEvent::OpFailed(format!("Vault import failed: {e}"))),
+                }
+            }
+            Job::VaultExport { ids, fallback_dir, remove_from_vault } => {
+                cancel.store(false, Ordering::Relaxed);
+                let total_items = ids.len();
+                let mut done_bytes = 0u64;
+                let mut err: Option<String> = None;
+                let fb = Path::new(&fallback_dir);
+
+                for (idx, id) in ids.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        err = Some("Cancelled".into());
+                        break;
+                    }
+                    let pr_clone = progress.clone();
+                    let r = vault_mgr::with_vault(|v| {
+                        v.export_entry(id, None, fb, remove_from_vault, &cancel, &mut |n, name| {
+                            done_bytes += n;
+                            *pr_clone.lock().unwrap() = Some(TransferProgress {
+                                label: format!("Restoring {name}"),
+                                done_bytes,
+                                total_bytes: 0,
+                                done_items: idx,
+                                total_items,
+                            });
+                            bridge::wake();
+                        })
+                        .map(|_| ())
+                    });
+                    match r {
+                        Some(Ok(())) => {}
+                        Some(Err(e)) => {
+                            err = Some(e.to_string());
+                            break;
+                        }
+                        None => {
+                            err = Some("Vault is locked".into());
+                            break;
+                        }
+                    }
+                }
+                *progress.lock().unwrap() = None;
+                match err {
+                    None => push_event(
+                        &events,
+                        JobEvent::OpDone {
+                            message: format!("Restored {total_items} item(s) out of Private Vault"),
+                            refresh: true,
+                        },
+                    ),
+                    Some(e) => push_event(&events, JobEvent::OpFailed(format!("Restore failed: {e}"))),
+                }
+            }
+            Job::VaultChangePassword { old_password, new_password } => {
+                let res = vault_mgr::with_vault(|v| v.change_password(&old_password, &new_password));
+                match res {
+                    Some(Ok(())) => push_event(&events, JobEvent::OpDone { message: "Vault password updated".into(), refresh: false }),
+                    Some(Err(e)) => push_event(&events, JobEvent::OpFailed(e.to_string())),
+                    None => push_event(&events, JobEvent::OpFailed("Vault is locked".into())),
                 }
             }
         }

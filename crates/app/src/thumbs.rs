@@ -10,8 +10,18 @@ use android_activity::AndroidApp;
 use holo_platform::render::Renderer;
 
 use crate::bridge;
+use crate::vault_mgr;
 
 pub const THUMB_PX: u32 = 128;
+
+/// Generate a 128x128 premultiplied RGBA thumbnail for any local image or video (used when importing to Vault).
+pub fn make_thumb_rgba(app: &AndroidApp, path: &str, is_video: bool) -> Option<Vec<u8>> {
+    if is_video {
+        bridge::video_thumbnail(app, path, THUMB_PX)
+    } else {
+        decode_square_thumb(path, THUMB_PX)
+    }
+}
 
 struct Decoded {
     path: String,
@@ -117,7 +127,19 @@ fn worker_loop(app: AndroidApp, shared: Arc<(Mutex<Shared>, Condvar)>) {
                 s = cv.wait(s).unwrap();
             }
         };
-        let rgba = if is_video {
+        let rgba = if let Some(vid) = vault_mgr::strip_vault_id(&path) {
+            if let Some(cached) = vault_mgr::read_thumb(vid)
+                && cached.len() == (THUMB_PX * THUMB_PX * 4) as usize
+            {
+                Some(cached)
+            } else if !is_video {
+                vault_mgr::read_image_bytes(vid, 25 * 1024 * 1024)
+                    .and_then(|bytes| decode_square_thumb_bytes(&bytes, THUMB_PX))
+                    .inspect(|px| vault_mgr::save_thumb(vid, px))
+            } else {
+                None
+            }
+        } else if is_video {
             bridge::video_thumbnail(&app, &path, THUMB_PX)
         } else {
             decode_square_thumb(&path, THUMB_PX)
@@ -138,6 +160,19 @@ fn decode_square_thumb(path: &str, size: u32) -> Option<Vec<u8>> {
         return None;
     }
     let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    finish_thumb(img, size)
+}
+
+fn decode_square_thumb_bytes(bytes: &[u8], size: u32) -> Option<Vec<u8>> {
+    let img = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+    finish_thumb(img, size)
+}
+
+fn finish_thumb(img: image::DynamicImage, size: u32) -> Option<Vec<u8>> {
     let thumb = img.resize_to_fill(size, size, image::imageops::FilterType::Triangle);
     let mut rgba = thumb.to_rgba8().into_raw();
     // Renderer expects premultiplied RGBA.
