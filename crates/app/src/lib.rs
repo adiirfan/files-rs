@@ -5,6 +5,7 @@ mod bridge;
 mod thumbs;
 mod ui;
 mod vault_mgr;
+mod watcher;
 mod worker;
 
 pub(crate) use holo_platform::{gl_surface, refresh, render, update, vsync};
@@ -107,9 +108,13 @@ fn android_main(app: AndroidApp) {
                         ui.on_resume(&app);
                         sched.request_redraw();
                     }
-                    MainEvent::Pause => visible = false,
+                    MainEvent::Pause => {
+                        visible = false;
+                        ui.on_pause();
+                    }
                     MainEvent::Stop => {
                         visible = false;
+                        ui.on_pause();
                         ui.on_background(&app);
                     }
                     MainEvent::RedrawNeeded { .. } => {
@@ -180,6 +185,9 @@ fn android_main(app: AndroidApp) {
         }
         if ui.poll_worker(&app) {
             sched.request_redraw();
+        }
+        if ui.take_clear_thumb_failures() {
+            thumbs.clear_failed();
         }
         if let (Some(g), Some(r)) = (gfx.as_ref().filter(|g| g.has_surface()), renderer.as_mut())
             && thumbs.drain_to_atlas(g.gl(), r)

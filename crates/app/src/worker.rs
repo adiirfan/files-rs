@@ -131,6 +131,7 @@ pub enum JobEvent {
 
 pub struct VfsWorker {
     queue: Arc<(Mutex<VecDeque<Job>>, Condvar)>,
+    home_scan: Arc<(Mutex<Option<(Vec<String>, HashSet<String>)>>, Condvar)>,
     events: Arc<Mutex<Vec<JobEvent>>>,
     progress: Arc<Mutex<Option<TransferProgress>>>,
     cancel: Arc<AtomicBool>,
@@ -139,6 +140,7 @@ pub struct VfsWorker {
 impl VfsWorker {
     pub fn spawn(app: &AndroidApp) -> VfsWorker {
         let queue = Arc::new((Mutex::new(VecDeque::<Job>::new()), Condvar::new()));
+        let home_scan = Arc::new((Mutex::new(None::<(Vec<String>, HashSet<String>)>), Condvar::new()));
         let events = Arc::new(Mutex::new(Vec::<JobEvent>::new()));
         let progress = Arc::new(Mutex::new(None::<TransferProgress>));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -153,10 +155,23 @@ impl VfsWorker {
             .spawn(move || run(app_bg, q, ev, pr, cn))
             .expect("vfs worker thread");
 
-        VfsWorker { queue, events, progress, cancel }
+        let hs = home_scan.clone();
+        let ev_hs = events.clone();
+        thread::Builder::new()
+            .name("home-scanner".into())
+            .spawn(move || run_home_scanner(hs, ev_hs))
+            .expect("home scanner thread");
+
+        VfsWorker { queue, home_scan, events, progress, cancel }
     }
 
     pub fn submit(&self, job: Job) {
+        if let Job::ScanHome { roots, favorites } = job {
+            let (lock, cv) = &*self.home_scan;
+            *lock.lock().unwrap() = Some((roots, favorites));
+            cv.notify_one();
+            return;
+        }
         let (lock, cv) = &*self.queue;
         let mut q = lock.lock().unwrap();
         // Coalesce stale List jobs when the user taps rapidly.
@@ -188,6 +203,26 @@ impl VfsWorker {
 fn push_event(events: &Mutex<Vec<JobEvent>>, ev: JobEvent) {
     events.lock().unwrap().push(ev);
     bridge::wake();
+}
+
+fn run_home_scanner(
+    home_scan: Arc<(Mutex<Option<(Vec<String>, HashSet<String>)>>, Condvar)>,
+    events: Arc<Mutex<Vec<JobEvent>>>,
+) {
+    loop {
+        let (roots, favorites) = {
+            let (lock, cv) = &*home_scan;
+            let mut slot = lock.lock().unwrap();
+            loop {
+                if let Some(req) = slot.take() {
+                    break req;
+                }
+                slot = cv.wait(slot).unwrap();
+            }
+        };
+        let (stats, recent) = local::scan_stats(&roots, &favorites);
+        push_event(&events, JobEvent::HomeScanned { stats, recent });
+    }
 }
 
 fn run(
@@ -226,10 +261,7 @@ fn run(
                 };
                 push_event(&events, JobEvent::Listed { gen_id, target, result: res });
             }
-            Job::ScanHome { roots, favorites } => {
-                let (stats, recent) = local::scan_stats(&roots, &favorites);
-                push_event(&events, JobEvent::HomeScanned { stats, recent });
-            }
+            Job::ScanHome { .. } => {}
             Job::Mkdir { backend, path, connections } => {
                 match open_backend(&backend, &connections).and_then(|mut b| b.mkdir(&path)) {
                     Ok(()) => push_event(&events, JobEvent::OpDone { message: "Folder created".into(), refresh: true }),

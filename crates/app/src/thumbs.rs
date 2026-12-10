@@ -24,12 +24,12 @@ pub fn make_thumb_rgba(app: &AndroidApp, path: &str, is_video: bool) -> Option<V
 }
 
 struct Decoded {
-    path: String,
+    key: String,
     rgba: Option<Vec<u8>>,
 }
 
 struct Shared {
-    queue: VecDeque<(String, bool)>,
+    queue: VecDeque<(String, String, bool)>,
     queued: HashSet<String>,
     ready: Vec<Decoded>,
 }
@@ -73,38 +73,43 @@ impl ThumbLoader {
         for item in ready {
             match item.rgba {
                 Some(px) if px.len() == (THUMB_PX * THUMB_PX * 4) as usize => {
-                    r.icon(gl, &item.path, &px, THUMB_PX, THUMB_PX);
+                    r.icon(gl, &item.key, &px, THUMB_PX, THUMB_PX);
                     any = true;
                 }
                 _ => {
-                    self.failed.insert(item.path);
+                    self.failed.insert(item.key);
                 }
             }
         }
         any
     }
 
-    pub fn uv(&mut self, r: &mut Renderer, path: &str, is_video: bool) -> Option<[f32; 4]> {
-        if let Some(uv) = r.icon_uv(path) {
+    pub fn uv(&mut self, r: &mut Renderer, path: &str, modified: i64, size: u64, is_video: bool) -> Option<[f32; 4]> {
+        let key = format!("{path}#{modified}#{size}");
+        if let Some(uv) = r.icon_uv(&key) {
             return Some(uv);
         }
-        if self.failed.contains(path) {
+        if self.failed.contains(&key) {
             return None;
         }
         let (lock, cv) = &*self.shared;
         let mut s = lock.lock().unwrap();
-        if s.queued.insert(path.to_string()) {
+        if s.queued.insert(key.clone()) {
             // Keep queue bounded so fast scrolling prioritizes visible media.
             if s.queue.len() >= 48 {
-                if let Some((old, _)) = s.queue.pop_front() {
-                    s.queued.remove(&old);
+                if let Some((old_key, _, _)) = s.queue.pop_front() {
+                    s.queued.remove(&old_key);
                 }
             }
-            s.queue.push_back((path.to_string(), is_video));
+            s.queue.push_back((key, path.to_string(), is_video));
             drop(s);
             cv.notify_one();
         }
         None
+    }
+
+    pub fn clear_failed(&mut self) {
+        self.failed.clear();
     }
 
     pub fn clear_pending(&mut self) {
@@ -117,7 +122,7 @@ impl ThumbLoader {
 
 fn worker_loop(app: AndroidApp, shared: Arc<(Mutex<Shared>, Condvar)>) {
     loop {
-        let (path, is_video) = {
+        let (key, path, is_video) = {
             let (lock, cv) = &*shared;
             let mut s = lock.lock().unwrap();
             loop {
@@ -146,8 +151,8 @@ fn worker_loop(app: AndroidApp, shared: Arc<(Mutex<Shared>, Condvar)>) {
         };
         let (lock, _) = &*shared;
         let mut s = lock.lock().unwrap();
-        s.queued.remove(&path);
-        s.ready.push(Decoded { path, rgba });
+        s.queued.remove(&key);
+        s.ready.push(Decoded { key, rgba });
         drop(s);
         bridge::wake();
     }

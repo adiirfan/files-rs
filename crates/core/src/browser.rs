@@ -115,6 +115,13 @@ impl BrowserState {
 
     pub fn set_entries(&mut self, entries: Vec<Entry>, show_hidden: bool, sort: SortBy, desc: bool) {
         self.raw_entries = entries;
+        if self.select_mode {
+            let existing: HashSet<&str> = self.raw_entries.iter().map(|e| e.path.as_str()).collect();
+            self.selected.retain(|p| existing.contains(p.as_str()));
+            if self.selected.is_empty() {
+                self.select_mode = false;
+            }
+        }
         self.loading = false;
         self.error = None;
         self.rebuild_visible(show_hidden, sort, desc);
@@ -248,5 +255,39 @@ mod tests {
         assert_eq!(parent_path("/"), None);
         assert_eq!(join_path("/storage/emulated/0", "Download"), "/storage/emulated/0/Download");
         assert_eq!(join_path("", "Movies"), "Movies");
+    }
+
+    #[test]
+    fn set_entries_prunes_missing_selections() {
+        let mut b = BrowserState::default();
+        b.set_entries(
+            vec![
+                Entry::new("a.txt".into(), "/a.txt".into(), false, 10, 100),
+                Entry::new("b.txt".into(), "/b.txt".into(), false, 20, 200),
+            ],
+            false,
+            SortBy::Name,
+            false,
+        );
+        b.toggle_select("/a.txt");
+        b.toggle_select("/b.txt");
+        assert!(b.select_mode);
+        assert_eq!(b.selected.len(), 2);
+
+        // Reload without /b.txt: selection should keep only /a.txt.
+        b.set_entries(
+            vec![Entry::new("a.txt".into(), "/a.txt".into(), false, 10, 100)],
+            false,
+            SortBy::Name,
+            false,
+        );
+        assert!(b.select_mode);
+        assert_eq!(b.selected.len(), 1);
+        assert!(b.selected.contains("/a.txt"));
+
+        // Reload empty: selection clears and select_mode exits.
+        b.set_entries(Vec::new(), false, SortBy::Name, false);
+        assert!(!b.select_mode);
+        assert!(b.selected.is_empty());
     }
 }

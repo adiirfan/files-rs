@@ -1,7 +1,7 @@
 //! Local filesystem backend (Internal Storage, SD Card, USB OTG), Google Files
 //! parity category scanner, Trash with restore, and pure-Rust ZIP archives.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -219,12 +219,17 @@ fn copy_dir_local(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Fast local directory walker skipping protected/hidden system trees for Google Files parity categories.
-fn walk_local_files(roots: &[String], max_files: usize, mut visit: impl FnMut(&Entry)) {
-    let mut stack: Vec<(PathBuf, usize)> = roots.iter().map(|r| (PathBuf::from(r), 0)).collect();
+/// Fast BFS local directory walker skipping protected/hidden system trees for Google Files parity categories.
+fn walk_local_files_filtered(
+    roots: &[String],
+    max_files: usize,
+    mut name_filter: impl FnMut(&str) -> bool,
+    mut visit: impl FnMut(&Entry),
+) {
+    let mut queue: VecDeque<(PathBuf, usize)> = roots.iter().map(|r| (PathBuf::from(r), 0)).collect();
     let mut seen = 0usize;
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > 7 || seen >= max_files {
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth > 8 || seen >= max_files {
             continue;
         }
         let Ok(rd) = fs::read_dir(&dir) else { continue };
@@ -236,18 +241,24 @@ fn walk_local_files(roots: &[String], max_files: usize, mut visit: impl FnMut(&E
             }
             let Ok(ft) = item.file_type() else { continue };
             if ft.is_dir() {
-                stack.push((p, depth + 1));
+                queue.push_back((p, depth + 1));
             } else if ft.is_file() {
-                if let Some(e) = entry_from_path(&p) {
+                seen += 1;
+                if name_filter(fname)
+                    && let Some(e) = entry_from_path(&p)
+                {
                     visit(&e);
-                    seen += 1;
-                    if seen >= max_files {
-                        break;
-                    }
+                }
+                if seen >= max_files {
+                    break;
                 }
             }
         }
     }
+}
+
+fn walk_local_files(roots: &[String], max_files: usize, visit: impl FnMut(&Entry)) {
+    walk_local_files_filtered(roots, max_files, |_| true, visit);
 }
 
 pub fn scan_category(roots: &[String], cat: Category, favorites: &HashSet<String>) -> Vec<Entry> {
@@ -271,22 +282,36 @@ pub fn scan_category(roots: &[String], cat: Category, favorites: &HashSet<String
         return favorites.iter().filter_map(|p| entry_from_path(Path::new(p))).collect();
     }
     let mut out = Vec::new();
-    walk_local_files(roots, 8000, |e| {
-        let matched = match cat {
-            Category::Images => e.kind == EntryKind::Image,
-            Category::Videos => e.kind == EntryKind::Video,
-            Category::Audio => e.kind == EntryKind::Audio,
-            Category::Documents => e.kind == EntryKind::Document,
-            Category::Apps => e.kind == EntryKind::Apk,
-            Category::Archives => e.kind == EntryKind::Archive,
-            Category::Recent => true,
-            Category::LargeFiles => e.size >= 20 * 1024 * 1024,
+    walk_local_files_filtered(
+        roots,
+        100_000,
+        |fname| match cat {
+            Category::Images => EntryKind::from_name(fname, false) == EntryKind::Image,
+            Category::Videos => EntryKind::from_name(fname, false) == EntryKind::Video,
+            Category::Audio => EntryKind::from_name(fname, false) == EntryKind::Audio,
+            Category::Documents => EntryKind::from_name(fname, false) == EntryKind::Document,
+            Category::Apps => EntryKind::from_name(fname, false) == EntryKind::Apk,
+            Category::Archives => EntryKind::from_name(fname, false) == EntryKind::Archive,
+            Category::Recent | Category::LargeFiles => true,
             Category::Downloads | Category::Favorites => false,
-        };
-        if matched {
-            out.push(e.clone());
-        }
-    });
+        },
+        |e| {
+            let matched = match cat {
+                Category::Images => e.kind == EntryKind::Image,
+                Category::Videos => e.kind == EntryKind::Video,
+                Category::Audio => e.kind == EntryKind::Audio,
+                Category::Documents => e.kind == EntryKind::Document,
+                Category::Apps => e.kind == EntryKind::Apk,
+                Category::Archives => e.kind == EntryKind::Archive,
+                Category::Recent => true,
+                Category::LargeFiles => e.size >= 20 * 1024 * 1024,
+                Category::Downloads | Category::Favorites => false,
+            };
+            if matched {
+                out.push(e.clone());
+            }
+        },
+    );
     if cat == Category::Recent {
         out.sort_by(|a, b| b.modified.cmp(&a.modified));
         out.truncate(80);
@@ -325,7 +350,7 @@ pub fn scan_stats(roots: &[String], favorites: &HashSet<String>) -> (CategorySta
         }
     }
 
-    walk_local_files(roots, 8000, |e| {
+    walk_local_files(roots, 100_000, |e| {
         let idx = match e.kind {
             EntryKind::Image => Some(1),
             EntryKind::Video => Some(2),
@@ -670,6 +695,33 @@ mod tests {
         assert_eq!(extracted, 2);
         assert_eq!(fs::read(tmp.join("extracted/album/hello.txt")).unwrap(), b"hello zip world");
         assert_eq!(fs::read(tmp.join("extracted/album/sub/data.bin")).unwrap(), vec![0x42u8; 4096]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bfs_walker_visits_shallow_siblings_first_and_sees_new_files() {
+        let tmp = std::env::temp_dir().join(format!("files_rs_bfs_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Alpha/sub1/sub2")).unwrap();
+        fs::create_dir_all(tmp.join("Pictures")).unwrap();
+        for i in 0..10 {
+            fs::write(tmp.join(format!("Alpha/sub1/sub2/deep_{i}.txt")), b"x").unwrap();
+        }
+        fs::write(tmp.join("Pictures/photo1.jpg"), b"img").unwrap();
+
+        let roots = vec![tmp.to_string_lossy().into_owned()];
+        // With a tiny cap of 3, BFS visits depth-1 files (Pictures/photo1.jpg) before depth-3 files.
+        let mut shallow = Vec::new();
+        walk_local_files(&roots, 3, |e| shallow.push(e.name.clone()));
+        assert!(shallow.iter().any(|n| n == "photo1.jpg"), "expected shallow sibling first, got {shallow:?}");
+
+        // Adding a new file after an initial scan is picked up on the next category scan.
+        fs::write(tmp.join("Pictures/photo2.png"), b"img2").unwrap();
+        let imgs = scan_category(&roots, Category::Images, &HashSet::new());
+        let names: HashSet<String> = imgs.into_iter().map(|e| e.name).collect();
+        assert!(names.contains("photo1.jpg"));
+        assert!(names.contains("photo2.png"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

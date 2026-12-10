@@ -30,6 +30,7 @@ use holo_platform::update;
 use crate::bridge::{self, VaultBioResult};
 use crate::thumbs::ThumbLoader;
 use crate::vault_mgr;
+use crate::watcher::DirWatcher;
 use crate::worker::{Job, JobEvent, VfsWorker};
 
 const POPUP_BG: u32 = 0x1C1C1C;
@@ -41,6 +42,7 @@ const BOX_FILL: u32 = 0x1A1A1A;
 const BOX_EDGE: u32 = 0x8C8C8C;
 const SIDEBAR_ANIM: Duration = Duration::from_millis(190);
 const TOAST_DUR: Duration = Duration::from_secs(2);
+const PULL_REFRESH_DP: f32 = 72.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TouchKind {
@@ -166,7 +168,12 @@ pub struct FilesUi {
     stats: CategoryStats,
     recent: Vec<Entry>,
     worker: VfsWorker,
+    watcher: DirWatcher,
     list_gen: u64,
+    paused: bool,
+    refreshing: bool,
+    manual_refresh: bool,
+    clear_thumb_failures: bool,
 
     // Sidebar slide state (0 = closed, 1 = open)
     sidebar_shown: f32,
@@ -206,6 +213,7 @@ impl FilesUi {
         let has_permission = bridge::has_storage_permission(app);
         let volumes = bridge::storage_volumes(app);
         let worker = VfsWorker::spawn(app);
+        let watcher = DirWatcher::spawn();
 
         let mut browser = BrowserState::default();
         browser.favorites = favorites;
@@ -221,7 +229,12 @@ impl FilesUi {
             stats: CategoryStats::default(),
             recent: Vec::new(),
             worker,
+            watcher,
             list_gen: 0,
+            paused: false,
+            refreshing: false,
+            manual_refresh: false,
+            clear_thumb_failures: false,
             sidebar_shown: 0.0,
             sidebar_slide: None,
             sidebar_scroller: Scroller::new(8.0 * density, density),
@@ -242,7 +255,17 @@ impl FilesUi {
             external_vault_view: false,
         };
         ui.refresh_home();
+        ui.sync_watcher();
         ui
+    }
+
+    pub fn take_clear_thumb_failures(&mut self) -> bool {
+        std::mem::take(&mut self.clear_thumb_failures)
+    }
+
+    pub fn on_pause(&mut self) {
+        self.paused = true;
+        self.watcher.watch(Vec::new());
     }
 
     pub fn on_resume(&mut self, app: &AndroidApp) {
@@ -250,12 +273,21 @@ impl FilesUi {
         let in_vault = matches!(self.browser.current, NavTarget::Vault { .. }) && vault_mgr::is_unlocked();
         bridge::set_secure_screen(app, in_vault);
         let perm = bridge::has_storage_permission(app);
+        let perm_changed = perm != self.has_permission;
+        self.has_permission = perm;
         self.volumes = bridge::storage_volumes(app);
-        if perm != self.has_permission {
-            self.has_permission = perm;
+        let returning = self.paused;
+        self.paused = false;
+        self.sync_watcher();
+        if perm_changed || returning {
+            self.clear_thumb_failures = true;
             self.refresh_home();
             if self.browser.current != NavTarget::BrowseHome && self.browser.current != NavTarget::Settings {
-                self.reload_current();
+                if perm_changed {
+                    self.reload_current();
+                } else {
+                    self.reload_current_silent();
+                }
             }
         }
     }
@@ -278,6 +310,7 @@ impl FilesUi {
             self.browser.query.clear();
             self.content_scroller.reset();
             self.refresh_home();
+            self.sync_watcher();
         }
         if show_toast {
             self.toast("Private Vault locked");
@@ -399,22 +432,27 @@ impl FilesUi {
     fn navigate(&mut self, app: &AndroidApp, target: NavTarget) {
         self.close_sidebar(Instant::now());
         self.search_focused = false;
+        self.refreshing = false;
+        self.manual_refresh = false;
         bridge::show_keyboard(app, false);
         bridge::clear_text(app);
         bridge::set_secure_screen(app, matches!(target, NavTarget::Vault { .. }));
         self.browser.navigate(target);
         self.content_scroller.reset();
         self.reload_current();
+        self.sync_watcher();
     }
 
     fn reload_current(&mut self) {
         match &self.browser.current {
             NavTarget::BrowseHome => {
                 self.browser.loading = false;
+                self.refreshing = false;
                 self.refresh_home();
             }
             NavTarget::Settings => {
                 self.browser.loading = false;
+                self.refreshing = false;
             }
             target => {
                 self.list_gen += 1;
@@ -431,16 +469,75 @@ impl FilesUi {
         }
     }
 
+    fn reload_current_silent(&mut self) {
+        match &self.browser.current {
+            NavTarget::BrowseHome => self.refresh_home(),
+            NavTarget::Settings => {}
+            target => {
+                self.list_gen += 1;
+                self.refreshing = true;
+                self.worker.submit(Job::List {
+                    gen_id: self.list_gen,
+                    target: target.clone(),
+                    roots: self.local_roots(),
+                    favorites: self.browser.favorites.clone(),
+                    connections: self.connections.clone(),
+                });
+            }
+        }
+    }
+
+    fn sync_watcher(&self) {
+        if self.paused {
+            self.watcher.watch(Vec::new());
+            return;
+        }
+        let paths = match &self.browser.current {
+            NavTarget::Directory { backend: BackendId::Local(_), path } => vec![path.clone()],
+            NavTarget::Category(Category::Downloads) => self
+                .local_roots()
+                .into_iter()
+                .flat_map(|r| [join_path(&r, "Download"), join_path(&r, "Downloads")])
+                .collect(),
+            NavTarget::Trash => vec![join_path(&self.primary_root(), ".files-rs-trash")],
+            _ => Vec::new(),
+        };
+        self.watcher.watch(paths);
+    }
+
+    fn trigger_manual_refresh(&mut self, app: &AndroidApp) {
+        self.volumes = bridge::storage_volumes(app);
+        self.clear_thumb_failures = true;
+        self.manual_refresh = true;
+        self.refreshing = true;
+        self.refresh_home();
+        if self.browser.current != NavTarget::BrowseHome && self.browser.current != NavTarget::Settings {
+            self.reload_current_silent();
+        }
+    }
+
     pub fn poll_worker(&mut self, app: &AndroidApp) -> bool {
+        let mut changed = false;
+        if self.watcher.take_dirty() {
+            self.volumes = bridge::storage_volumes(app);
+            self.reload_current_silent();
+            self.refresh_home();
+            changed = true;
+        }
         let events = self.worker.drain_events();
         if events.is_empty() {
-            return false;
+            return changed;
         }
         for ev in events {
             match ev {
                 JobEvent::Listed { gen_id, target, result } => {
                     if gen_id != self.list_gen || target != self.browser.current {
                         continue;
+                    }
+                    self.refreshing = false;
+                    if self.manual_refresh {
+                        self.manual_refresh = false;
+                        self.toast("Updated");
                     }
                     match result {
                         Ok(entries) => {
@@ -455,6 +552,11 @@ impl FilesUi {
                 JobEvent::HomeScanned { stats, recent } => {
                     self.stats = stats;
                     self.recent = recent;
+                    if self.manual_refresh && self.browser.current == NavTarget::BrowseHome {
+                        self.manual_refresh = false;
+                        self.refreshing = false;
+                        self.toast("Updated");
+                    }
                 }
                 JobEvent::VaultUnlocked { created, used_password } => {
                     self.dialog = None;
@@ -486,7 +588,8 @@ impl FilesUi {
                 JobEvent::OpDone { message, refresh } => {
                     self.toast(message);
                     if refresh {
-                        self.reload_current();
+                        self.volumes = bridge::storage_volumes(app);
+                        self.reload_current_silent();
                         self.refresh_home();
                     }
                 }
@@ -606,8 +709,11 @@ impl FilesUi {
         }
         if self.browser.go_up_or_back().is_some() {
             bridge::set_secure_screen(app, matches!(self.browser.current, NavTarget::Vault { .. }));
+            self.refreshing = false;
+            self.manual_refresh = false;
             self.content_scroller.reset();
             self.reload_current();
+            self.sync_watcher();
             return true;
         }
         false
@@ -991,7 +1097,17 @@ impl FilesUi {
                 let is_tap = if was_sb {
                     matches!(self.sidebar_scroller.touch_up(t.x, t.y, t.t), ListGesture::Tap { .. })
                 } else if was_content {
-                    matches!(self.content_scroller.touch_up(t.x, t.y, t.t), ListGesture::Tap { .. })
+                    match self.content_scroller.touch_up(t.x, t.y, t.t) {
+                        ListGesture::Tap { .. } => true,
+                        ListGesture::PullDown { dy } => {
+                            if dy >= PULL_REFRESH_DP * m.d && self.browser.current != NavTarget::Settings {
+                                bridge::buzz(app);
+                                self.trigger_manual_refresh(app);
+                            }
+                            false
+                        }
+                        ListGesture::Scroll => false,
+                    }
                 } else {
                     down_pos.is_none_or(|(sx, sy)| (t.x - sx).hypot(t.y - sy) <= 24.0 * m.d)
                 };
@@ -1850,6 +1966,10 @@ impl FilesUi {
                 if row == cur {
                     let added = self.browser.toggle_favorite(&entry.path);
                     self.save_favorites();
+                    self.refresh_home();
+                    if self.browser.current == NavTarget::Category(Category::Favorites) {
+                        self.reload_current_silent();
+                    }
                     self.toast(if added { "Added to Favorites" } else { "Removed from Favorites" });
                     return;
                 }
@@ -2475,73 +2595,71 @@ impl FilesUi {
                 self.draw_browse_home(gl, r, batch, thumbs, m, scroll);
             }
             _ => {
-                if self.browser.loading {
-                    r.text(gl, batch, "Loading…", m.content.0 + 20.0 * d, m.content.1 + 42.0 * d, 15.0 * d, m.content.2 - 40.0 * d, quiet, Weight::Light);
-                    return;
-                }
-                if let Some(err) = &self.browser.error {
-                    r.text(gl, batch, err, m.content.0 + 20.0 * d, m.content.1 + 42.0 * d, 14.0 * d, m.content.2 - 40.0 * d, Rgba::hex(0xFF6B6B), Weight::Regular);
-                    return;
-                }
                 let count = self.browser.visible.len();
-                if count == 0 {
-                    r.text(gl, batch, "Empty folder", m.content.0 + 20.0 * d, m.content.1 + 42.0 * d, 15.0 * d, m.content.2 - 40.0 * d, Rgba::hex(PLACEHOLDER), Weight::Light);
+                if self.browser.loading {
                     self.content_scroller.set_bounds(0.0);
-                    return;
-                }
-                match self.settings.view {
-                    ViewMode::List => {
-                        self.content_scroller.set_bounds(m.list_content_height(count) - m.content.3);
-                        let first = (scroll / m.row_h).floor().max(0.0) as usize;
-                        let last = (((scroll + m.content.3) / m.row_h).ceil() as usize).min(count);
-                        for i in first..last {
-                            let entry = &self.browser.visible[i];
-                            let ry = m.content.1 + i as f32 * m.row_h - scroll;
-                            let sel = self.browser.selected.contains(&entry.path);
-                            if sel || self.pressed == Some(Hit::EntryRow(i)) {
-                                batch.rect(Rect::new(m.content.0, ry, m.content.2, m.row_h), accent.with_alpha(0.22), 0.0);
-                            }
-                            let icon_s = 40.0 * d;
-                            let ix = m.content.0 + 14.0 * d;
-                            let iy = ry + (m.row_h - icon_s) / 2.0;
-                            draw_entry_icon(gl, r, batch, thumbs, entry, (ix, iy, icon_s), self.settings.thumbnails, d);
+                    r.text(gl, batch, "Loading…", m.content.0 + 20.0 * d, m.content.1 + 42.0 * d, 15.0 * d, m.content.2 - 40.0 * d, quiet, Weight::Light);
+                } else if let Some(err) = &self.browser.error {
+                    self.content_scroller.set_bounds(0.0);
+                    r.text(gl, batch, err, m.content.0 + 20.0 * d, m.content.1 + 42.0 * d, 14.0 * d, m.content.2 - 40.0 * d, Rgba::hex(0xFF6B6B), Weight::Regular);
+                } else if count == 0 {
+                    self.content_scroller.set_bounds(0.0);
+                    r.text(gl, batch, "Empty folder", m.content.0 + 20.0 * d, m.content.1 + 42.0 * d, 15.0 * d, m.content.2 - 40.0 * d, Rgba::hex(PLACEHOLDER), Weight::Light);
+                } else {
+                    match self.settings.view {
+                        ViewMode::List => {
+                            self.content_scroller.set_bounds(m.list_content_height(count) - m.content.3);
+                            let first = (scroll / m.row_h).floor().max(0.0) as usize;
+                            let last = (((scroll + m.content.3) / m.row_h).ceil() as usize).min(count);
+                            for i in first..last {
+                                let entry = &self.browser.visible[i];
+                                let ry = m.content.1 + i as f32 * m.row_h - scroll;
+                                let sel = self.browser.selected.contains(&entry.path);
+                                if sel || self.pressed == Some(Hit::EntryRow(i)) {
+                                    batch.rect(Rect::new(m.content.0, ry, m.content.2, m.row_h), accent.with_alpha(0.22), 0.0);
+                                }
+                                let icon_s = 40.0 * d;
+                                let ix = m.content.0 + 14.0 * d;
+                                let iy = ry + (m.row_h - icon_s) / 2.0;
+                                draw_entry_icon(gl, r, batch, thumbs, entry, (ix, iy, icon_s), self.settings.thumbnails, d);
 
-                            let tx = ix + icon_s + 14.0 * d;
-                            let max_w = m.content.2 - (tx - m.content.0) - 92.0 * d;
-                            r.text(gl, batch, &entry.name, tx, ry + 27.0 * d, 15.0 * d, max_w, white, Weight::Regular);
-                            let sub = entry_subtitle(entry);
-                            r.text(gl, batch, &sub, tx, ry + 48.0 * d, 12.0 * d, max_w, quiet, Weight::Regular);
+                                let tx = ix + icon_s + 14.0 * d;
+                                let max_w = m.content.2 - (tx - m.content.0) - 92.0 * d;
+                                r.text(gl, batch, &entry.name, tx, ry + 27.0 * d, 15.0 * d, max_w, white, Weight::Regular);
+                                let sub = entry_subtitle(entry);
+                                r.text(gl, batch, &sub, tx, ry + 48.0 * d, 12.0 * d, max_w, quiet, Weight::Regular);
 
-                            draw_tickbox(batch, m.content.0 + m.content.2 - 64.0 * d, ry + m.row_h / 2.0, sel, d);
-                            // Overflow 3 dots
-                            let dx = m.content.0 + m.content.2 - 24.0 * d;
-                            for dot in -1..=1 {
-                                batch.circle(dx, ry + m.row_h / 2.0 + dot as f32 * 5.0 * d, 1.7 * d, quiet);
+                                draw_tickbox(batch, m.content.0 + m.content.2 - 64.0 * d, ry + m.row_h / 2.0, sel, d);
+                                // Overflow 3 dots
+                                let dx = m.content.0 + m.content.2 - 24.0 * d;
+                                for dot in -1..=1 {
+                                    batch.circle(dx, ry + m.row_h / 2.0 + dot as f32 * 5.0 * d, 1.7 * d, quiet);
+                                }
+                                batch.rect(Rect::new(m.content.0 + 14.0 * d, ry + m.row_h - 1.0 * d, m.content.2 - 28.0 * d, 1.0 * d), Rgba::hex(ROW_LINE), 0.0);
                             }
-                            batch.rect(Rect::new(m.content.0 + 14.0 * d, ry + m.row_h - 1.0 * d, m.content.2 - 28.0 * d, 1.0 * d), Rgba::hex(ROW_LINE), 0.0);
                         }
-                    }
-                    ViewMode::Grid => {
-                        self.content_scroller.set_bounds(m.grid_content_height(count) - m.content.3);
-                        for i in 0..count {
-                            let gr = m.grid_rect(i, scroll);
-                            if gr.1 + gr.3 < m.content.1 || gr.1 > m.content.1 + m.content.3 {
-                                continue;
-                            }
-                            let entry = &self.browser.visible[i];
-                            let sel = self.browser.selected.contains(&entry.path);
-                            batch.rect(Rect::new(gr.0, gr.1, gr.2, gr.3), if sel { accent.with_alpha(0.22) } else { Rgba::hex(CARD_BG) }, 2.0 * d);
-                            batch.outline(Rect::new(gr.0, gr.1, gr.2, gr.3), if sel { accent } else { Rgba::hex(ROW_LINE) }, 2.0 * d, 1.0 * d);
-                            let icon_s = 48.0 * d;
-                            draw_entry_icon(gl, r, batch, thumbs, entry, (gr.0 + (gr.2 - icon_s) / 2.0, gr.1 + 14.0 * d, icon_s), self.settings.thumbnails, d);
-                            let em = 12.0 * d;
-                            let tw = r.measure(&entry.name, em, gr.2 - 12.0 * d, Weight::Regular);
-                            r.text(gl, batch, &entry.name, gr.0 + (gr.2 - tw) / 2.0, gr.1 + 80.0 * d, em, gr.2 - 12.0 * d, white, Weight::Regular);
-                            let sz = if entry.is_dir { "Folder".into() } else { format_bytes(entry.size) };
-                            let sw = r.measure(&sz, 10.5 * d, gr.2 - 12.0 * d, Weight::Regular);
-                            r.text(gl, batch, &sz, gr.0 + (gr.2 - sw) / 2.0, gr.1 + 98.0 * d, 10.5 * d, gr.2 - 12.0 * d, quiet, Weight::Regular);
-                            if sel || self.browser.select_mode {
-                                draw_tickbox(batch, gr.0 + gr.2 - 14.0 * d, gr.1 + 14.0 * d, sel, d);
+                        ViewMode::Grid => {
+                            self.content_scroller.set_bounds(m.grid_content_height(count) - m.content.3);
+                            for i in 0..count {
+                                let gr = m.grid_rect(i, scroll);
+                                if gr.1 + gr.3 < m.content.1 || gr.1 > m.content.1 + m.content.3 {
+                                    continue;
+                                }
+                                let entry = &self.browser.visible[i];
+                                let sel = self.browser.selected.contains(&entry.path);
+                                batch.rect(Rect::new(gr.0, gr.1, gr.2, gr.3), if sel { accent.with_alpha(0.22) } else { Rgba::hex(CARD_BG) }, 2.0 * d);
+                                batch.outline(Rect::new(gr.0, gr.1, gr.2, gr.3), if sel { accent } else { Rgba::hex(ROW_LINE) }, 2.0 * d, 1.0 * d);
+                                let icon_s = 48.0 * d;
+                                draw_entry_icon(gl, r, batch, thumbs, entry, (gr.0 + (gr.2 - icon_s) / 2.0, gr.1 + 14.0 * d, icon_s), self.settings.thumbnails, d);
+                                let em = 12.0 * d;
+                                let tw = r.measure(&entry.name, em, gr.2 - 12.0 * d, Weight::Regular);
+                                r.text(gl, batch, &entry.name, gr.0 + (gr.2 - tw) / 2.0, gr.1 + 80.0 * d, em, gr.2 - 12.0 * d, white, Weight::Regular);
+                                let sz = if entry.is_dir { "Folder".into() } else { format_bytes(entry.size) };
+                                let sw = r.measure(&sz, 10.5 * d, gr.2 - 12.0 * d, Weight::Regular);
+                                r.text(gl, batch, &sz, gr.0 + (gr.2 - sw) / 2.0, gr.1 + 98.0 * d, 10.5 * d, gr.2 - 12.0 * d, quiet, Weight::Regular);
+                                if sel || self.browser.select_mode {
+                                    draw_tickbox(batch, gr.0 + gr.2 - 14.0 * d, gr.1 + 14.0 * d, sel, d);
+                                }
                             }
                         }
                     }
@@ -2555,6 +2673,44 @@ impl FilesUi {
             let strength = (over.abs() / (160.0 * d)).min(1.0);
             let y = if over < 0.0 { m.content.1 } else { m.content.1 + m.content.3 };
             batch.glow(Rect::new(m.content.0 + m.content.2 * 0.15, y, m.content.2 * 0.7, 1.0), accent.with_alpha(0.55 * strength), 0.0, 26.0 * d * (0.5 + strength));
+        }
+        // Pull-to-refresh indicator & background refresh bar
+        if over < 0.0 && self.browser.current != NavTarget::Settings {
+            let pull = -over;
+            let thresh = PULL_REFRESH_DP * d;
+            let frac = (pull / thresh).min(1.0);
+            let line_w = m.content.2 * frac;
+            batch.rect(Rect::new(m.content.0 + (m.content.2 - line_w) / 2.0, m.content.1, line_w, 3.0 * d), accent, 0.0);
+            if pull > 20.0 * d {
+                let lbl = if pull >= thresh { "Release to refresh" } else { "Pull to refresh" };
+                let em = 11.5 * d;
+                let tw = r.measure(lbl, em, m.content.2 - 32.0 * d, Weight::Medium);
+                let pw = tw + 24.0 * d;
+                let ph = 26.0 * d;
+                let px = m.content.0 + (m.content.2 - pw) / 2.0;
+                let py = m.content.1 + 10.0 * d;
+                batch.rect(Rect::new(px, py, pw, ph), Rgba::hex(POPUP_BG), 2.0 * d);
+                batch.outline(
+                    Rect::new(px, py, pw, ph),
+                    if pull >= thresh { accent } else { Rgba::hex(POPUP_BORDER) },
+                    2.0 * d,
+                    1.0 * d,
+                );
+                r.text(
+                    gl,
+                    batch,
+                    lbl,
+                    px + 12.0 * d,
+                    py + ph / 2.0 + r.ascent(em) / 2.0 - 0.5 * d,
+                    em,
+                    tw + 2.0,
+                    if pull >= thresh { accent } else { quiet },
+                    Weight::Medium,
+                );
+            }
+        }
+        if self.refreshing && !self.browser.loading {
+            batch.rect(Rect::new(m.content.0, m.content.1, m.content.2, 2.0 * d), accent, 0.0);
         }
     }
 
@@ -2940,7 +3096,7 @@ fn draw_entry_icon(
     if use_thumbs
         && matches!(entry.kind, EntryKind::Image | EntryKind::Video)
         && (entry.path.starts_with('/') || entry.path.starts_with(vault_mgr::VAULT_URI_PREFIX))
-        && let Some(uv) = thumbs.uv(r, &entry.path, entry.kind == EntryKind::Video)
+        && let Some(uv) = thumbs.uv(r, &entry.path, entry.modified, entry.size, entry.kind == EntryKind::Video)
     {
         batch.image(Rect::new(x, y, s, s), uv, 3.0 * d, 1.0);
         if entry.kind == EntryKind::Video {
